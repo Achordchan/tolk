@@ -9,6 +9,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// mainTitleBar keeps the system title bar on Windows, coloured by nativeTitleBar.
+func mainTitleBar(*mygo.WindowOptions) {}
+
 var dwmSetWindowAttribute = windows.NewLazySystemDLL("dwmapi.dll").NewProc("DwmSetWindowAttribute")
 
 // nativeTitleBar colours the title bar and its text (Windows 11; earlier

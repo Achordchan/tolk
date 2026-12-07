@@ -8,6 +8,10 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	// Since 1.0 MyGo's own strings (the Edit and Window menus, its dialogs)
+	// are only translated when their catalogs are linked in.
+	_ "github.com/egoist/mygo/locales/zh-Hans"
+	_ "github.com/egoist/mygo/locales/zh-Hant"
 
 	"tolk/internal/autostart"
 	"tolk/internal/dlx"

@@ -45,7 +45,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.27.1"
+          go-version: "1.27.3"
       - name: Check the version everywhere
         run: |
           set -euo pipefail
@@ -89,7 +89,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.27.1"
+          go-version: "1.27.3"
       - uses: oven-sh/setup-bun@v2
       - run: bun install
       - name: Tests (includes the real PowerShell update swap)
@@ -140,7 +140,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.27.1"
+          go-version: "1.27.3"
       - uses: oven-sh/setup-bun@v2
       - run: bun install
       - run: go test ./...
@@ -264,7 +264,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.27.1"
+          go-version: "1.27.3"
       - name: Download the assets
         env:
           GH_TOKEN: ${{ github.token }}

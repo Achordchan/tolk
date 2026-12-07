@@ -480,7 +480,9 @@ details.adv > :not(summary) { animation: guide-page .18s var(--ease-out); }
 :is(.pane-body, textarea.list, .langs, .c-list, .ud-notes, .dd-menu, .pane textarea, .output)::-webkit-scrollbar-track { background: transparent; }
 
 /* ---- update dialog (update.ts) ---- */
-dialog.update-dialog { width: min(460px, 92vw); height: auto; max-height: 80vh; padding: 24px; }
+/* fit-content, not auto: a modal dialog is pinned to all four edges, so auto
+   stretches it to max-height and leaves a gap under the buttons. */
+dialog.update-dialog { width: min(460px, 92vw); height: fit-content; max-height: 80vh; padding: 24px; }
 dialog.update-dialog[open] { display: flex; flex-direction: column; gap: 14px; }
 dialog.update-dialog h2 { font-size: 19px; }
 .ud-head { display: flex; align-items: center; gap: 14px; }

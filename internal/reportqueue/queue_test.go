@@ -53,3 +53,28 @@ func TestConsentAndIDs(t *testing.T) {
 		t.Fatal("unsafe id accepted")
 	}
 }
+
+// A sender waiting on an empty queue hears of the next report.
+func TestEnqueueSignalsQueued(t *testing.T) {
+	select { // drain what other tests left
+	case <-Queued():
+	default:
+	}
+	dir := t.TempDir()
+	if err := Enqueue(dir, report.Report{SubmissionID: "signal1", Title: "t", Kind: report.Crash}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-Queued():
+	default:
+		t.Fatal("Enqueue did not signal")
+	}
+	if err := Enqueue(dir, report.Report{SubmissionID: "../bad"}); err == nil {
+		t.Fatal("invalid id accepted")
+	}
+	select {
+	case <-Queued():
+		t.Fatal("a refused report signalled")
+	default:
+	}
+}

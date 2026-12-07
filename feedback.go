@@ -83,7 +83,19 @@ func init() {
 				case <-ctx.Done():
 					return
 				case <-time.After(delay):
-					reportqueue.Flush(ctx, dir)
+				}
+				if reportqueue.Flush(ctx, dir) {
+					// Nothing left to send: wait for the next report rather
+					// than reading the queue every minute for nothing. The
+					// long recheck covers one queued by another process.
+					select {
+					case <-ctx.Done():
+						return
+					case <-reportqueue.Queued():
+					case <-time.After(30 * time.Minute):
+					}
+					delay = time.Second
+					continue
 				}
 				if delay < time.Minute {
 					delay *= 2

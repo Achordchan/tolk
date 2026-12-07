@@ -16,6 +16,11 @@ import (
 
 var mu sync.Mutex
 var flushGate = make(chan struct{}, 1)
+var queued = make(chan struct{}, 1)
+
+// Queued receives after Enqueue saved a report in this process, so a sender
+// that found the queue empty can wait for it instead of looking every minute.
+func Queued() <-chan struct{} { return queued }
 
 // Enqueue writes atomically; the submission ID survives every retry.
 func Enqueue(dir string, r report.Report) error {
@@ -59,7 +64,14 @@ func Enqueue(dir string, r report.Report) error {
 	if err = f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	if err = os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	select {
+	case queued <- struct{}{}:
+	default:
+	}
+	return nil
 }
 
 // Enabled reads current consent on every attempt; unreadable state fails closed.

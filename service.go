@@ -43,9 +43,26 @@ type TranslateResult struct {
 // Languages are the labels for the language pickers.
 func (Tolk) Languages() []string { return engine.Languages }
 
-// Translate runs the engine chosen in the legacy config.
+// Translate runs the engine chosen in the legacy config. Only the main
+// window calls it, and its page ignores any answer but the newest, so a new
+// call cancels the one before: one still queued or retrying is never sent,
+// and none holds the one slot of the 内置引擎 the new one waits for.
 func (Tolk) Translate(text, source, target string) (TranslateResult, error) {
-	return translate(text, source, target)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mainTranslation.Lock()
+	if mainTranslation.cancel != nil {
+		mainTranslation.cancel()
+	}
+	mainTranslation.cancel = cancel
+	mainTranslation.Unlock()
+	return translateContext(ctx, text, source, target)
+}
+
+// mainTranslation holds the cancel of the main window's latest translation.
+var mainTranslation struct {
+	sync.Mutex
+	cancel context.CancelFunc
 }
 
 // TranslateOnboarding always uses Microsoft without reading or changing the
@@ -64,6 +81,10 @@ func (Tolk) TranslateOnboarding(text, target string) (TranslateResult, error) {
 // translate wraps newlines in a marker so engines keep paragraph breaks, as
 // dazuo-win did.
 func translate(text, source, target string) (TranslateResult, error) {
+	return translateContext(context.Background(), text, source, target)
+}
+
+func translateContext(ctx context.Context, text, source, target string) (TranslateResult, error) {
 	p, err := legacy.DefaultPath()
 	if err != nil {
 		return TranslateResult{}, err
@@ -85,7 +106,7 @@ func translate(text, source, target string) (TranslateResult, error) {
 	if r, ok := results.get(ck); ok {
 		return r, nil
 	}
-	r, err := runEngine(eng, api, text, source, target)
+	r, err := runEngineContext(ctx, eng, api, text, source, target)
 	if err == nil {
 		results.put(ck, r)
 	}

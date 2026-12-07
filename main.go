@@ -44,7 +44,7 @@ func main() {
 		}
 		initPlugin()
 		applyNativeTheme(loadPrefs().Theme)
-		win := mygo.NewWindow(mygo.WindowOptions{
+		opts := mygo.WindowOptions{
 			Title:  "Tolk",
 			Width:  960,
 			Height: 640,
@@ -58,7 +58,9 @@ func main() {
 			URL:             "/",
 			// Show explicitly after sizing and registering startup callbacks.
 			Hidden: true,
-		})
+		}
+		mainTitleBar(&opts)
+		win := mygo.NewWindow(opts)
 		// A size saved by an older version, when the minimum was smaller, is
 		// restored as is; grow it to the new minimum.
 		if w, h := win.Size(); w < minWidth || h < minHeight {

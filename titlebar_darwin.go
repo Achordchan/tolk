@@ -2,41 +2,17 @@
 
 package main
 
-import (
-	"sync"
+import "github.com/egoist/mygo"
 
-	"github.com/ebitengine/purego"
-	"github.com/egoist/mygo"
-)
-
-var titleBarObjC struct {
-	once sync.Once
-	ok   bool
-	sel  func(name string) uintptr
-	send func(obj, sel uintptr, on bool)
+// mainTitleBar hides the main window's title bar on macOS, so the panes run
+// to the top edge and the traffic lights sit in the row of the pane heads,
+// centred on their 56 px (window.css keeps the source pane's language clear
+// of them and lets the heads drag the window). With a title bar of its own
+// the window kept a hairline under it in every theme.
+func mainTitleBar(o *mygo.WindowOptions) {
+	o.TitleBarStyle = mygo.TitleBarHidden
+	o.TrafficLightPosition = &mygo.Point{X: 20, Y: 21}
 }
 
-// nativeTitleBar lets the window's background (set by tintTitleBar) show
-// through the title bar, so it takes the pink theme's colour; off gives it
-// back to the system. The title text keeps the system colour, which reads
-// fine on the light pink.
-func nativeTitleBar(w *mygo.Window, on bool, _, _ uint32) {
-	o := &titleBarObjC
-	o.once.Do(func() {
-		lib, err := purego.Dlopen("/usr/lib/libobjc.A.dylib", purego.RTLD_NOW|purego.RTLD_GLOBAL)
-		if err != nil {
-			return
-		}
-		purego.RegisterLibFunc(&o.sel, lib, "sel_registerName")
-		purego.RegisterLibFunc(&o.send, lib, "objc_msgSend")
-		o.ok = true
-	})
-	if !o.ok {
-		return
-	}
-	mygo.RunOnMain(func() {
-		if win := w.NativeHandle(); win != 0 {
-			o.send(win, o.sel("setTitlebarAppearsTransparent:"), on)
-		}
-	})
-}
+// nativeTitleBar has nothing to colour: the page draws the title bar.
+func nativeTitleBar(*mygo.Window, bool, uint32, uint32) {}

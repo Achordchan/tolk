@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -43,16 +44,62 @@ func TestBlockTranslation(t *testing.T) {
 	}
 }
 func TestFailureDoesNotExportPartialTranslation(t *testing.T) {
-	n := 0
-	res := exchange(t, `{"id":8,"blocks":["one","two"]}`, func(context.Context, string, string, string) (string, error) {
-		n++
-		if n == 2 {
+	res := exchange(t, `{"id":8,"blocks":["one","two"]}`, func(_ context.Context, text, _, _ string) (string, error) {
+		if text == "two" {
 			return "", errors.New("offline")
 		}
 		return "ok", nil
 	})
 	if res.Error != "offline" || len(res.Texts) != 0 {
 		t.Fatalf("%+v", res)
+	}
+}
+
+// Blocks are translated a few at a time, and the answer keeps their order
+// whichever finishes first.
+func TestBlocksTranslateConcurrentlyInOrder(t *testing.T) {
+	var running, peak atomic.Int32
+	res := exchange(t, `{"id":9,"blocks":["a","b","c","d","e","f","g","h"]}`, func(_ context.Context, text, _, _ string) (string, error) {
+		n := running.Add(1)
+		defer running.Add(-1)
+		for {
+			p := peak.Load()
+			if n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		// Earlier blocks take longer, so they finish last.
+		time.Sleep(time.Duration('i'-text[0]) * 5 * time.Millisecond)
+		return strings.ToUpper(text), nil
+	})
+	if res.Error != "" || strings.Join(res.Texts, "") != "ABCDEFGH" {
+		t.Fatalf("%+v", res)
+	}
+	if p := peak.Load(); p < 2 || p > blockWorkers {
+		t.Fatalf("peak concurrency %d, want 2..%d", p, blockWorkers)
+	}
+}
+
+// The first failure stops the blocks still running and starts no others.
+func TestFailureCancelsOtherBlocks(t *testing.T) {
+	var started atomic.Int32
+	res := exchange(t, `{"id":10,"blocks":["bad","x","x","x","x","x","x","x","x","x"]}`, func(ctx context.Context, text, _, _ string) (string, error) {
+		started.Add(1)
+		if text == "bad" {
+			return "", errors.New("quota exceeded")
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(5 * time.Second):
+			return "late", nil
+		}
+	})
+	if res.Error != "quota exceeded" || len(res.Texts) != 0 {
+		t.Fatalf("%+v", res)
+	}
+	if n := started.Load(); n > blockWorkers {
+		t.Fatalf("%d blocks started after the failure, want at most %d", n, blockWorkers)
 	}
 }
 

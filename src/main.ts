@@ -280,14 +280,27 @@ function drawInputState() {
   pasteBtn.hidden = !!input.value;
 }
 
-input.addEventListener("input", () => {
+function onInput() {
   drawInputState();
   if (!input.value.trim()) {
     clearTranslationState();
     return;
   }
   schedule();
+}
+// While an input method composes (pinyin and the like), the box holds letters
+// that are not the text yet: translate once the composition ends. WebKit fires
+// the last input event before compositionend, WebView2 after it, so both run
+// onInput and the debounce merges them.
+input.addEventListener("input", (e) => {
+  if ((e as InputEvent).isComposing) {
+    drawInputState();
+    clearTimeout(timer); // a pause on the candidate list is not the end of typing
+    return;
+  }
+  onInput();
 });
+input.addEventListener("compositionend", onInput);
 source.addEventListener("change", () => {
   if (source.value !== AUTO) showDetected("");
   void saveLanguages();

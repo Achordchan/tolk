@@ -163,6 +163,7 @@ func loadPrefs() Prefs {
 	}
 	prefs = out
 	prefsNow.Store(&out)
+	nudgeDoubleCopy()
 	return out
 }
 

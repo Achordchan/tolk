@@ -166,6 +166,21 @@ func firstShow(win *mygo.Window) {
 // Call it from App.WhenReady, before the window can be ready.
 func afterFirstShow(fn func()) { afterShown = append(afterShown, fn) }
 
+// doubleCopyWake ends the clipboard poll's idle wait when something it waits
+// on changes: the settings, or whether the helper's ⌘C⌘C hotkey runs.
+var doubleCopyWake = make(chan struct{}, 1)
+
+// doubleCopyIdleRecheck is how often the idle poll looks again anyway, in
+// case a change came without a nudge.
+const doubleCopyIdleRecheck = 2 * time.Second
+
+func nudgeDoubleCopy() {
+	select {
+	case doubleCopyWake <- struct{}{}:
+	default:
+	}
+}
+
 // watchDoubleCopy polls the clipboard change counter: the fallback, on both
 // systems, when the Ctrl/⌘+C presses themselves cannot be watched. Reading
 // the counter is nearly free, so it is sampled every 40 ms: two copies closer
@@ -195,6 +210,15 @@ func watchDoubleCopy(fire func(text string)) {
 		seen = txns
 		if !p.DoubleCopy || hotkeyActive() || borrowed { // the helper's hotkey handles it instead; 输入助手 borrows the clipboard
 			d = &doublecopy.Detector{} // forget history while switched off
+			if !borrowed {
+				// Nothing to watch until a switch changes: sleep instead of
+				// waking 25 times a second for nothing.
+				select {
+				case <-doubleCopyWake:
+				case <-time.After(doubleCopyIdleRecheck):
+				}
+				seen = inputAssistClipboardTransactions()
+			}
 			continue
 		}
 		d.Window = time.Duration(p.DoubleCopyMs) * time.Millisecond

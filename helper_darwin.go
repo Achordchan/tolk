@@ -138,6 +138,7 @@ func superviseHelper() {
 				hs.mu.Lock()
 				hs.client, hs.hkRunning, hs.iaActive = nil, false, false
 				hs.mu.Unlock()
+				nudgeDoubleCopy() // the clipboard poll takes ⌘C⌘C back
 				Logs.Warnf("原生助手已退出")
 			}
 		}
@@ -294,6 +295,7 @@ func helperEvent(name string, raw json.RawMessage) {
 		hs.mu.Lock()
 		hs.hkRunning, hs.hkError = false, e.Error
 		hs.mu.Unlock()
+		nudgeDoubleCopy()
 		Logs.Warnf("系统级快捷键已停止：%s，已退回到剪贴板检测", e.Error)
 		_ = MacNotice.Broadcast("系统级快捷键已停止：" + e.Error)
 	case "screenshot.error":
@@ -334,6 +336,7 @@ func macApplyHotkeys() {
 		hs.hkError = err.Error()
 	}
 	hs.mu.Unlock()
+	nudgeDoubleCopy()
 	if err != nil {
 		Logs.Warnf("设置系统级快捷键失败：%v", err)
 	} else if (p.SystemHotkey || p.ScreenshotHotkey) && !res.Running {

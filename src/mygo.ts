@@ -459,7 +459,12 @@ export const Tolk = {
   submitFeedback(description: string, contact: string, withLogs: boolean, submissionID: string): Promise<FeedbackResult> {
     return call("Tolk.SubmitFeedback", description, contact, withLogs, submissionID);
   },
-  /** Translate runs the engine chosen in the legacy config. */
+  /**
+   * Translate runs the engine chosen in the legacy config. Only the main
+   * window calls it, and its page ignores any answer but the newest, so a new
+   * call cancels the one before: one still queued or retrying is never sent,
+   * and none holds the one slot of the 内置引擎 the new one waits for.
+   */
   translate(text: string, source: string, target: string): Promise<TranslateResult> {
     return call("Tolk.Translate", text, source, target);
   },

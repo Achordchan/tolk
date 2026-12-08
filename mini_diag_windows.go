@@ -88,9 +88,8 @@ func collectMiniDiag(h uintptr) (miniDiag, bool) {
 	if m, _, _ := mdMonitorFromRect.Call(uintptr(unsafe.Pointer(&r)), mdMonitorNull); m == 0 {
 		d.OffScreen = true
 	}
-	// POINT goes by value: x in the low half, y in the high half.
 	cx, cy := (r.Left+r.Right)/2, (r.Top+r.Bottom)/2
-	at, _, _ := mdWindowFromPoint.Call(uintptr(uint32(cx)) | uintptr(uint32(cy))<<32)
+	at, _, _ := mdWindowFromPoint.Call(mdPointArgs(cx, cy)...)
 	if root, _, _ := mdGetAncestor.Call(at, mdGaRoot); root != h {
 		if root == 0 {
 			d.Cover = "（没有窗口）"

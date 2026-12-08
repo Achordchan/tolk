@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 
@@ -156,6 +157,7 @@ func showMiniOnMain(text string) {
 	restoreMiniInactive(miniWin)
 	miniWin.ShowInactive()
 	Logs.Infof("Mini 显示：visible=%v minimized=%v panel=%v", miniWin.IsVisible(), miniWin.IsMinimized(), miniWin.IsPanel())
+	logMiniDiag(mine)
 	go syncMiniWatch() // an outside click closes the bubble
 
 	go func() {
@@ -197,6 +199,30 @@ func showMiniOnMain(text string) {
 			}
 		})
 	}()
+}
+
+// logMiniDiag records where the bubble of copy seq went and what covers it,
+// now and once it has settled (and its page may have resized it), unless a
+// newer copy or a close came first. Main thread.
+func logMiniDiag(seq int) {
+	d, ok := collectMiniDiag(miniWin.NativeHandle())
+	if !ok {
+		return
+	}
+	Logs.Infof("Mini 窗口：%s；屏幕 %s", d, displaysSummary(mygo.Screen.Displays()))
+	time.AfterFunc(600*time.Millisecond, func() {
+		mygo.RunOnMain(func() {
+			miniMu.Lock()
+			current := seq == miniSeq && miniShown
+			miniMu.Unlock()
+			if !current {
+				return
+			}
+			if d, ok := collectMiniDiag(miniWin.NativeHandle()); ok {
+				Logs.Infof("Mini 窗口 0.6 秒后：%s", d)
+			}
+		})
+	})
 }
 
 // ResizeMini fits the bubble to its content; the page reports the size.

@@ -51,8 +51,10 @@ const lineOneBackoff = 10 * time.Minute
 // so a hung one still leaves the other room to answer.
 const secondRouteReserve = 10 * time.Second
 
-// firstRouteContext bounds the route tried first: with a deadline on ctx, a
-// third of what is left (at most secondRouteReserve) stays for the other one.
+// firstRouteContext bounds one request of the route tried first: with a
+// deadline on ctx, a third of what is left (at most secondRouteReserve) stays
+// for the other one. It is taken again for every chunk, so a long text whose
+// chunks together outlast the first bound still finishes on its route.
 func firstRouteContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	dl, ok := ctx.Deadline()
 	if !ok {
@@ -138,9 +140,7 @@ func (m *Microsoft) Translate(ctx context.Context, text, source, target string) 
 	// so a cancelled translation reads as context.Canceled, not as a failure.
 	var backupErr error
 	if backupFirst {
-		first, cancel := firstRouteContext(ctx)
-		res, err := m.translateChunks(first, text, sl, tl, m.backupChunk)
-		cancel()
+		res, err := m.translateChunks(ctx, text, sl, tl, m.backupChunk, true)
 		if err == nil {
 			res.Route = routeBackup
 			return res, nil
@@ -150,12 +150,8 @@ func (m *Microsoft) Translate(ctx context.Context, text, source, target string) 
 		}
 		backupErr = err
 	}
-	lineCtx, cancel := ctx, context.CancelFunc(func() {})
-	if !backupFirst { // 线路1 goes first: leave the backup its share
-		lineCtx, cancel = firstRouteContext(ctx)
-	}
-	res, err := m.translateChunks(lineCtx, text, sl, tl, m.webChunk)
-	cancel()
+	// 线路1 going first leaves the backup its share of the time.
+	res, err := m.translateChunks(ctx, text, sl, tl, m.webChunk, !backupFirst)
 	if err == nil {
 		m.mu.Lock()
 		m.lineOneOffUntil = time.Time{}
@@ -170,7 +166,7 @@ func (m *Microsoft) Translate(ctx context.Context, text, source, target string) 
 	m.lineOneOffUntil = time.Now().Add(lineOneBackoff)
 	m.mu.Unlock()
 	if backupErr == nil { // the backup has not been tried yet
-		res, backupErr = m.translateChunks(ctx, text, sl, tl, m.backupChunk)
+		res, backupErr = m.translateChunks(ctx, text, sl, tl, m.backupChunk, false)
 		if backupErr == nil {
 			res.Route = routeBackup
 			return res, nil
@@ -183,9 +179,10 @@ func (m *Microsoft) Translate(ctx context.Context, text, source, target string) 
 }
 
 // translateChunks sends text in pieces small enough for one request each and
-// puts the translations back together.
+// puts the translations back together. first bounds each request with
+// firstRouteContext, for the route tried first.
 func (m *Microsoft) translateChunks(ctx context.Context, text, sl, tl string,
-	one func(context.Context, string, string, string) (Result, error)) (Result, error) {
+	one func(context.Context, string, string, string) (Result, error), first bool) (Result, error) {
 	limit := webChunkLimit
 	var parts []chunkPart
 	var detected string
@@ -197,7 +194,12 @@ func (m *Microsoft) translateChunks(ctx context.Context, text, sl, tl string,
 		}
 		lead := chunk[:len(chunk)-len(strings.TrimLeft(chunk, " \t\r\n"))]
 		trail := chunk[len(strings.TrimRight(chunk, " \t\r\n")):]
-		res, err := one(ctx, core, sl, tl)
+		reqCtx, cancel := ctx, context.CancelFunc(func() {})
+		if first {
+			reqCtx, cancel = firstRouteContext(ctx)
+		}
+		res, err := one(reqCtx, core, sl, tl)
+		cancel()
 		if err != nil {
 			return Result{}, err
 		}

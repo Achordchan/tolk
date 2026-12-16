@@ -482,3 +482,40 @@ func TestMicrosoftHungLineOneLeavesBackupTime(t *testing.T) {
 		t.Fatal("线路1 should be backed off after timing out")
 	}
 }
+
+// A long text whose chunks together outlast the first route's bound still
+// finishes on 线路1 when it fits the caller's deadline: the bound is per chunk.
+func TestMicrosoftLongTextKeepsLineOne(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/translator":
+			w.Write([]byte(`IG:"I" data-iid="D" params_AbusePreventionHelper = [5,"T",3600000];`))
+		case "/ttranslatev3":
+			r.ParseForm()
+			select {
+			case <-time.After(600 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			w.Write([]byte(`[{"translations":[{"text":"段","to":"zh-Hans"}]}]`))
+		case "/translatetext":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	m := NewMicrosoft()
+	m.EntryURL = srv.URL + "/translator"
+	m.BackupURL = srv.URL + "/translatetext"
+	para := strings.Repeat("word ", 180) // 900 characters: one chunk each
+	text := strings.Join([]string{para, para, para, para}, "\n")
+	if n := len(splitText(text, webChunkLimit)); n != 4 {
+		t.Fatalf("%d chunks", n)
+	}
+	// 4 × 600ms = 2.4s: past a 2s bound on the whole text, inside 3s.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := m.Translate(ctx, text, "英语", "简体中文")
+	if err != nil || res.Route != "线路1" || strings.Count(res.Text, "段") != 4 {
+		t.Fatalf("%+v %v", res, err)
+	}
+}

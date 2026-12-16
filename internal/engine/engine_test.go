@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -148,6 +149,60 @@ func TestMicrosoftWebMode(t *testing.T) {
 	res, err := m.Translate(context.Background(), "hello", Auto, "简体中文")
 	if err != nil || res.Text != "你好" || res.Detected != "en" || calls != 1 {
 		t.Fatalf("got %+v, %v, calls %d", res, err, calls)
+	}
+}
+
+// Bing refuses requests whose user agent claims Edge (#72), and a refused
+// token gets one retry with a fresh page before the error reaches the user.
+func TestMicrosoftRetriesRefusedTokenWithChromeUA(t *testing.T) {
+	pages, calls := 0, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ua := r.UserAgent(); strings.Contains(ua, "Edg/") || !strings.Contains(ua, "Chrome/") {
+			t.Errorf("user agent %q", ua)
+		}
+		switch r.URL.Path {
+		case "/translator":
+			pages++
+			fmt.Fprintf(w, `IG:"I" data-iid="D" params_AbusePreventionHelper = [5,"T%d",3600000];`, pages)
+		case "/ttranslatev3":
+			r.ParseForm()
+			calls++
+			want := fmt.Sprintf("T%d", calls)
+			if got := r.PostForm.Get("token"); got != want {
+				t.Errorf("request %d sent token %q, want %q", calls, got, want)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if calls == 1 {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Write([]byte(`[{"translations":[{"text":"你好","to":"zh-Hans"}]}]`))
+		}
+	}))
+	defer srv.Close()
+	m := NewMicrosoft()
+	m.EntryURL = srv.URL + "/translator"
+	res, err := m.Translate(context.Background(), "hello", "英语", "简体中文")
+	if err != nil || res.Text != "你好" || pages != 2 || calls != 2 {
+		t.Fatalf("got %+v, %v, pages %d calls %d", res, err, pages, calls)
+	}
+}
+
+func TestMicrosoftForbiddenDoesNotMentionAPIKey(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/translator" {
+			w.Write([]byte(`IG:"I" data-iid="D" params_AbusePreventionHelper = [5,"T",3600000];`))
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+	m := NewMicrosoft()
+	m.EntryURL = srv.URL + "/translator"
+	_, err := m.Translate(context.Background(), "hello", "英语", "简体中文")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 403") || strings.Contains(err.Error(), "API Key") {
+		t.Fatalf("err = %v", err)
 	}
 }
 

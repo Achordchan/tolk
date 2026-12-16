@@ -31,7 +31,10 @@ var (
 
 const (
 	webChunkLimit = 1000
-	edgeUA        = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0"
+	// browserUA must not claim to be Edge: as of December 2026 ttranslatev3
+	// answers HTTP 403 to any request whose user agent has "Edg/" in it, while
+	// the same request as Chrome works (#72).
+	browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 )
 
 // Microsoft uses the free Bing translator web endpoint. There is no key mode.
@@ -146,7 +149,7 @@ func (m *Microsoft) refresh(ctx context.Context, force bool) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", edgeUA)
+	req.Header.Set("User-Agent", browserUA)
 	resp, err := m.Client.Do(req)
 	if err != nil {
 		return fmt.Errorf("无法连接到微软翻译，请检查网络连接或代理设置")
@@ -190,7 +193,7 @@ func (m *Microsoft) webChunk(ctx context.Context, text, sl, tl string) (Result, 
 			return Result{}, err
 		}
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.Header.Set("User-Agent", edgeUA)
+		req.Header.Set("User-Agent", browserUA)
 		req.Header.Set("Referer", "https://"+host+"/translator")
 		resp, err := m.Client.Do(req)
 		if err != nil {
@@ -206,6 +209,13 @@ func (m *Microsoft) webChunk(ctx context.Context, text, sl, tl string) (Result, 
 				continue
 			}
 			return Result{}, fmt.Errorf("微软翻译未返回结果，请稍后重试")
+		}
+		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && attempt == 0 {
+			// the token or session was refused: fetch a fresh page once
+			if err := m.refresh(ctx, true); err != nil {
+				return Result{}, err
+			}
+			continue
 		}
 		if resp.StatusCode != http.StatusOK {
 			return Result{}, statusError("微软翻译", resp.StatusCode)
@@ -256,7 +266,7 @@ func statusError(service string, status int) error {
 	case status == 429:
 		return fmt.Errorf("%s暂时限制了当前网络的访问（HTTP 429），请稍后再试", service)
 	case status == 401 || status == 403:
-		return fmt.Errorf("%s认证失败（HTTP %d），请检查 API Key 是否正确", service, status)
+		return fmt.Errorf("%s拒绝了这次请求（HTTP %d），请稍后重试，或先换一个翻译引擎", service, status)
 	case status >= 500:
 		return fmt.Errorf("%s服务端暂时不可用（HTTP %d），请稍后重试", service, status)
 	}

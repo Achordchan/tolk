@@ -687,11 +687,66 @@ func TestDownloadRangeOfUnknownTotal(t *testing.T) {
 	if checks != 1 {
 		t.Fatalf("verified %d times", checks)
 	}
+	if _, err := os.Stat(filepath.Join(dir, "p.zip.part")); !os.IsNotExist(err) {
+		t.Fatal("part left after the package passed")
+	}
 	if b, _ := os.ReadFile(path); !bytes.Equal(b, data) {
 		t.Fatal("package differs")
 	}
 	want := []string{"bytes=1200-", ""}
 	if got := log.get(); strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("requests %q", got)
+	}
+}
+
+// A route that will not continue the part and sends a whole package that
+// fails verification costs only that package: the part from before stays for
+// the next route, and the route is not asked for it whole once more.
+func TestDownloadBadWholeKeepsPart(t *testing.T) {
+	data := pkgBytes(4000)
+	bad := bytes.Repeat([]byte{'x'}, len(data))
+	for _, tc := range []struct {
+		name     string
+		requests []string
+		part     int
+	}{
+		// 416 at once: the whole answer is the only download.
+		{"refused at once", []string{"bytes=1200-", ""}, 1200},
+		// A range first, then 416: the package no longer holds what came
+		// before this route, so it is not fetched whole again.
+		{"refused after a range", []string{"bytes=1200-", "bytes=2200-", ""}, 2200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var log rangeLog
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				log.add(r)
+				switch rg := r.Header.Get("Range"); {
+				case rg == "":
+					w.Header().Set("Content-Length", fmt.Sprint(len(bad)))
+					w.Write(bad)
+				case rg == "bytes=1200-" && tc.part == 2200:
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes 1200-2199/%d", len(data)))
+					w.Header().Set("Content-Length", "1000")
+					w.WriteHeader(http.StatusPartialContent)
+					w.Write(data[1200:2200])
+				default:
+					w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				}
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			part := filepath.Join(dir, "p.zip.part")
+			os.WriteFile(part, data[:1200], 0o600)
+			info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+			if _, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil); err == nil {
+				t.Fatal("a bad package passed")
+			}
+			if got := log.get(); strings.Join(got, "|") != strings.Join(tc.requests, "|") {
+				t.Fatalf("requests %q", got)
+			}
+			if b, _ := os.ReadFile(part); !bytes.Equal(b, data[:tc.part]) {
+				t.Fatalf("part is %d bytes", len(b))
+			}
+		})
 	}
 }

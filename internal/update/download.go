@@ -75,6 +75,9 @@ func (c *Checker) Download(ctx context.Context, info *Info, dir string, progress
 			}
 		}
 		if err == nil {
+			// A whole download leaves the part it did not need until the
+			// package is known good; now it can go.
+			os.Remove(dest + partSuffix)
 			return path, nil
 		}
 		if ctx.Err() != nil {
@@ -112,6 +115,10 @@ func (c *Checker) routeDownload(ctx context.Context, u, name, dest string, want 
 		r, err := c.fetchTo(ctx, u, dest, want, true, progress)
 		if first {
 			continued = r.resumed
+		}
+		if r.fresh {
+			// A whole answer took the place of what was there before.
+			continued = false
 		}
 		if err == nil || !r.progressed || ctx.Err() != nil {
 			return r.path, continued, err
@@ -156,12 +163,14 @@ func dropPart(tmp string) error {
 var errSizeMismatch = errors.New("更新包大小与发布信息不一致")
 
 // fetchResult is what one fetchTo attempt did: the finished file, whether it
-// continued a part left before, and whether the part ended longer than it was
-// before the attempt.
+// continued a part left before, whether the part ended longer than it was
+// before the attempt, and whether a whole answer took the part's place (as
+// the new part, or as the package) so nothing from before is in it.
 type fetchResult struct {
 	path       string
 	resumed    bool
 	progressed bool
+	fresh      bool
 }
 
 // fetchTo downloads url to dest. With resume, a part an earlier attempt left
@@ -302,6 +311,8 @@ func (c *Checker) fetchPart(ctx context.Context, url, dest string, want int64, r
 				if os.Rename(out, tmp) != nil {
 					os.Remove(out)
 					res.progressed = false
+				} else {
+					res.fresh = true
 				}
 			case out != tmp:
 				os.Remove(out) // shorter than the part from before: keep that
@@ -344,10 +355,9 @@ func (c *Checker) fetchPart(ctx context.Context, url, dest string, want int64, r
 		os.Remove(out)
 		return fetchResult{}, err
 	}
-	if out != tmp {
-		os.Remove(tmp) // the package came whole; the old part is no use now
-	}
-	res.path = dest
+	// A package that came whole leaves the part from before where it is:
+	// should the package fail verification, the next route continues that.
+	res.path, res.fresh = dest, out != tmp
 	return res, nil
 }
 

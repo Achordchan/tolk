@@ -241,7 +241,9 @@ async function run() {
     const detectedName = langName(res.detected);
     lastResult = { input: text, source: from, target: to, text: res.text, detected: detectedName };
     showDetected(from === AUTO ? detectedName : "");
-    status.textContent = `${(res.durationMs / 1000).toFixed(1)} 秒`;
+    // 微软翻译 names the route that answered: 线路1, or 备用 after 线路1 failed.
+    const route = res.route ? ` · ${res.route}` : "";
+    status.textContent = `${(res.durationMs / 1000).toFixed(1)} 秒${route}`;
     drawResultActions("done");
   } catch (e) {
     if (mine !== seq) return;

@@ -217,6 +217,8 @@ export interface TranslateResult {
   text: string;
   detected: string;
   engine: string;
+  /** endpoint that answered: 微软翻译 "线路1" or "备用", else empty */
+  route: string;
   durationMs: number;
 }
 

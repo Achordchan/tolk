@@ -16,6 +16,9 @@ const Auto = "自动检测"
 type Result struct {
 	Text     string `json:"text"`
 	Detected string `json:"detected"` // engine language code, may be empty
+	// Route names the endpoint an engine with several of them answered from
+	// (微软翻译: "线路1" or "备用"); empty for the others.
+	Route string `json:"route"`
 }
 
 // Engine translates text between two named languages.

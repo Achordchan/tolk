@@ -487,3 +487,63 @@ func TestDownloadBoundsTinyRanges(t *testing.T) {
 		t.Fatalf("part is %d bytes", len(b))
 	}
 }
+
+// A whole answer too large to be the package is turned down before anything
+// is written: the part from before stays as it was.
+func TestDownloadOversizeAnswerKeepsPart(t *testing.T) {
+	data := pkgBytes(4000)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(maxPackageBytes+1))
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	part := filepath.Join(dir, "p.zip.part")
+	os.WriteFile(part, data[:3000], 0o600)
+	info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+	if _, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil); err == nil || !strings.Contains(err.Error(), "过大") {
+		t.Fatalf("err %v", err)
+	}
+	if b, _ := os.ReadFile(part); !bytes.Equal(b, data[:3000]) {
+		t.Fatalf("part is %d bytes", len(b))
+	}
+}
+
+// Without a size in the metadata, the range answer's total is the size: an
+// answer that ends short of its range is continued, not taken for the package.
+func TestDownloadShortRangeWithoutKnownSize(t *testing.T) {
+	data := pkgBytes(4000)
+	var log rangeLog
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(r)
+		var start int
+		fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-", &start)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(data)-1, len(data)))
+		if start == 1200 {
+			// No Content-Length: the body just ends early, without an error.
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write(data[start : start+1000])
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprint(len(data)-start))
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(data[start:])
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "p.zip.part"), data[:1200], 0o600)
+	info := &Info{name: "p.zip", url: srv.URL + "/p.zip"}
+	path, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); !bytes.Equal(b, data) {
+		t.Fatal("package differs")
+	}
+	want := []string{"bytes=1200-", "bytes=2200-"}
+	if got := log.get(); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("requests %q", got)
+	}
+}

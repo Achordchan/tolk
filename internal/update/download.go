@@ -234,7 +234,7 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 		total += have
 	}
 	if total > maxPackageBytes || want > maxPackageBytes || size > maxPackageBytes {
-		os.Remove(tmp)
+		// Nothing written yet: a part from before stays as it was.
 		return fetchResult{}, errors.New("更新包体积过大")
 	}
 	if size > 0 {
@@ -305,13 +305,26 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 		os.Remove(out)
 		return fetchResult{}, err
 	}
-	if rangeEnd >= 0 && done == rangeEnd+1 && size > 0 && done < size {
-		// The range was sent in full and the package goes on: keep the
-		// part and ask for the next range.
-		res.progressed = done > before
-		return res, errMoreToFetch
+	if rangeEnd >= 0 {
+		switch {
+		case done < rangeEnd+1:
+			// The answer ended short of the range it promised: a break
+			// like any other, so the part is kept and continued.
+			res.progressed = done > before
+			return res, io.ErrUnexpectedEOF
+		case done > rangeEnd+1:
+			os.Remove(out)
+			return fetchResult{}, errSizeMismatch
+		case size > 0 && done < size:
+			// The range was sent in full and the package goes on: keep
+			// the part and ask for the next range.
+			res.progressed = done > before
+			return res, errMoreToFetch
+		}
 	}
-	if want > 0 && done != want {
+	// size is the package's length as the metadata or the range answer gave
+	// it, whichever is known.
+	if size > 0 && done != size {
 		os.Remove(out)
 		return fetchResult{}, errSizeMismatch
 	}

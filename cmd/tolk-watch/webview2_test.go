@@ -95,4 +95,7 @@ func TestWebView2LinkLive(t *testing.T) {
 	if len(b) < 1<<20 || string(b[:2]) != "MZ" {
 		t.Fatalf("not an executable: %d bytes", len(b))
 	}
+	if err := verifyDownloaded(dest); err != nil {
+		t.Fatal(err)
+	}
 }

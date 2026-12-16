@@ -114,6 +114,26 @@ begin
   DownloadPage.ShowBaseNameInsteadOfUrl := True;
 end;
 
+// 放进 PowerShell 单引号字符串：单引号要写两遍。
+function PsQuote(S: String): String;
+begin
+  Result := S;
+  StringChangeEx(Result, '''', '''''', True);
+end;
+
+// 下载来的文件必须带有效的 Authenticode 签名，且签名者是微软，才会运行：
+// HTTPS 被代理替换了内容时不能照样执行。用系统自带的 PowerShell 检查。
+function SignedByMicrosoft(Path: String): Boolean;
+var
+  Code: Integer;
+begin
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
+    '$s = Get-AuthenticodeSignature -LiteralPath ''' + PsQuote(Path) + '''; ' +
+    'if ($s.Status -eq ''Valid'' -and $s.SignerCertificate.Subject -match ''(^|, )O=Microsoft Corporation(,|$)'') { exit 0 } else { exit 1 }"',
+    '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
 // 下载微软的小安装器并静默运行；安装器不是用管理员身份运行的，WebView2 装给当前用户。
 // 装好返回空串，否则返回原因。
 function InstallWebView2(): String;
@@ -139,6 +159,12 @@ begin
       Result := '下载失败：' + GetExceptionMessage;
       Exit;
     end;
+    if not SignedByMicrosoft(Setup) then
+    begin
+      Result := '下载的安装程序没有通过微软签名校验，没有运行它';
+      Exit;
+    end;
+    Log('WebView2: signature verified');
     if not WizardSilent then
     begin
       DownloadPage.SetText('正在安装 WebView2', '要联网从微软下载，可能要几分钟，请稍候……');
@@ -173,9 +199,11 @@ begin
   if Error <> '' then
   begin
     Log('WebView2: ' + Error);
-    SuppressibleMsgBox('WebView2 没有装成：' + Error + '。' + #13#10#13#10 +
+    // 静默安装没人点「确定」：只记日志，照常装完。
+    if not WizardSilent then
+      MsgBox('WebView2 没有装成：' + Error + '。' + #13#10#13#10 +
       'Tolk 会照常装好，但要先装上 WebView2 才能打开。请打开下面的地址手动下载安装：' + #13#10 +
-      '{#WebView2Url}', mbError, MB_OK, IDOK);
+      '{#WebView2Url}', mbError, MB_OK);
   end;
 end;
 

@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows/registry"
@@ -42,8 +44,7 @@ func webView2Installed() bool {
 // already follows an install: then only the manual way is left.
 func offerWebView2(tried bool) bool {
 	if tried {
-		messageBox("Tolk 还是打不开：系统里仍然找不到 Microsoft Edge WebView2 运行时。\n\n"+
-			"点「确定」会打开微软的下载地址，请手动下载安装，然后再打开 Tolk。", mbIconError)
+		messageBox("Tolk 还是打不开：系统里仍然找不到 Microsoft Edge WebView2 运行时。\n\n"+manualWebView2, mbIconError)
 		openLink(webView2URL)
 		return false
 	}
@@ -58,7 +59,7 @@ func offerWebView2(tried bool) bool {
 	if err == nil {
 		return true
 	}
-	messageBox(fmt.Sprintf("WebView2 没有装成：%v\n\n点「确定」会打开微软的下载地址，请手动下载安装，然后再打开 Tolk。", err), mbIconError)
+	messageBox(fmt.Sprintf("WebView2 没有装成：%v\n\n%s", err, manualWebView2), mbIconError)
 	openLink(webView2URL)
 	return false
 }
@@ -79,10 +80,49 @@ func installWebView2() error {
 	if err := fetchBootstrapper(ctx, client, webView2URL, setup); err != nil {
 		return fmt.Errorf("下载安装程序失败：%w", err)
 	}
+	if err := signedByMicrosoft(setup); err != nil {
+		return err
+	}
 	if err := exec.Command(setup).Run(); err != nil {
 		return fmt.Errorf("安装程序出错：%w", err)
 	}
 	return nil
+}
+
+// manualWebView2 is the way left when the automatic install did not work. The
+// address is in the text too, for a Windows where the browser does not open.
+const manualWebView2 = "点「确定」会打开微软的下载地址，请手动下载安装，然后再打开 Tolk：\n" + webView2URL
+
+// verifyScript passes when the file in TOLK_VERIFY_FILE has a valid
+// Authenticode signature by Microsoft: what came over HTTPS is still checked
+// before it runs, in case a proxy replaced it.
+const verifyScript = `$s = Get-AuthenticodeSignature -LiteralPath $env:TOLK_VERIFY_FILE
+if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match '(^|, )O=Microsoft Corporation(,|$)') { exit 0 }
+Write-Output "$($s.Status) $($s.SignerCertificate.Subject)"
+exit 1`
+
+// signedByMicrosoft checks path with the system's PowerShell, without a
+// console window popping up from this windowsgui launcher.
+func signedByMicrosoft(path string) error {
+	ps := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", verifyScript)
+	cmd.Env = append(os.Environ(), "TOLK_VERIFY_FILE="+path)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("下载的安装程序没有通过微软签名校验，没有运行它（%s）", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+const createNoWindow = 0x08000000
+
+// verifyDownloaded is the signature check where there is one (Windows).
+func verifyDownloaded(path string) error { return signedByMicrosoft(path) }
+
+// relaunchFailed says WebView2 is in but Tolk did not start again.
+func relaunchFailed(err error) {
+	messageBox(fmt.Sprintf("WebView2 已经装好，但 Tolk 没能自动重新打开：%v\n\n请手动打开 Tolk。", err), mbIconError)
 }
 
 // openLink opens u in the default browser.

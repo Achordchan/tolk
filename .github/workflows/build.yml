@@ -40,6 +40,12 @@ jobs:
       - run: go test ./...
       # 输入助手（Windows）：对真实窗口读选区、粘贴替换、还原剪贴板、摆放浮层。
       # 截图工作区（Windows）：预热、控件 DLL 缓存命中、开始后弹出选区。
+      # 启动器下载微软的真实链接并校验签名（#74），也确认未签名的文件会被拒绝。
+      - name: Launcher fetches and verifies the WebView2 setup (Windows)
+        if: runner.os == 'Windows'
+        env:
+          TOLK_WEBVIEW2_LIVE: "1"
+        run: go test -count=1 -v -run 'WebView2|Signed' ./cmd/tolk-watch
       - name: Input Assist and the screenshot workspace against a real desktop (Windows)
         if: runner.os == 'Windows'
         env:
@@ -89,8 +95,9 @@ jobs:
           $lines | ForEach-Object { $_.Line }
           if ($p.ExitCode -ne 0) { throw "setup exit code $($p.ExitCode)" }
           if (-not ($lines | Where-Object { $_.Line -match 'WebView2: downloaded' })) { throw 'bootstrapper not downloaded' }
+          if (-not ($lines | Where-Object { $_.Line -match 'WebView2: signature verified' })) { throw 'signature not verified' }
           if (-not ($lines | Where-Object { $_.Line -match 'WebView2: setup exit code' })) { throw 'bootstrapper not run' }
-          if ($lines | Where-Object { $_.Line -notmatch 'WebView2: (downloaded|setup exit code)' }) { throw 'installer reported a WebView2 error' }
+          if ($lines | Where-Object { $_.Line -notmatch 'WebView2: (downloaded|signature verified|setup exit code)' }) { throw 'installer reported a WebView2 error' }
       - uses: actions/upload-artifact@v4
         continue-on-error: true # the account's Actions artifact quota may be spent
         with:

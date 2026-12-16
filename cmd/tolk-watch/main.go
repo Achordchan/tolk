@@ -158,7 +158,9 @@ func main() {
 				again := exec.Command(exe, os.Args[1:]...)
 				again.Env = append(os.Environ(), webView2Tried+"=1")
 				prepare(again)
-				_ = again.Start()
+				if err := again.Start(); err != nil {
+					relaunchFailed(err)
+				}
 			}
 			return
 		}

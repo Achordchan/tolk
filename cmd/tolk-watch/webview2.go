@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"unicode/utf16"
 )
 
 // webView2URL is Microsoft's fixed link to the WebView2 Evergreen Bootstrapper,
@@ -78,4 +81,25 @@ func fetchBootstrapper(ctx context.Context, client *http.Client, u, dest string)
 		os.Remove(dest)
 	}
 	return err
+}
+
+// verifyScript passes when the file in TOLK_VERIFY_FILE has a valid
+// Authenticode signature by Microsoft: what came over HTTPS is still checked
+// before it runs, in case a proxy replaced it. The installer runs the same
+// script (TestInstallerVerifiesTheSameWay); the path goes in the environment,
+// never into the script.
+const verifyScript = "$s = Get-AuthenticodeSignature -LiteralPath $env:TOLK_VERIFY_FILE\n" +
+	"if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match '(^|, )O=Microsoft Corporation(,|$)') { exit 0 }\n" +
+	"Write-Output \"$($s.Status) $($s.SignerCertificate.Subject)\"\n" +
+	"exit 1"
+
+// encodedVerifyScript is verifyScript for powershell -EncodedCommand (base64
+// of UTF-16LE), which leaves no quoting to the command line.
+func encodedVerifyScript() string {
+	u := utf16.Encode([]rune(verifyScript))
+	b := make([]byte, 2*len(u))
+	for i, c := range u {
+		binary.LittleEndian.PutUint16(b[2*i:], c)
+	}
+	return base64.StdEncoding.EncodeToString(b)
 }

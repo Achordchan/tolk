@@ -93,22 +93,14 @@ func installWebView2() error {
 // address is in the text too, for a Windows where the browser does not open.
 const manualWebView2 = "点「确定」会打开微软的下载地址，请手动下载安装，然后再打开 Tolk：\n" + webView2URL
 
-// verifyScript passes when the file in TOLK_VERIFY_FILE has a valid
-// Authenticode signature by Microsoft: what came over HTTPS is still checked
-// before it runs, in case a proxy replaced it.
-const verifyScript = `$s = Get-AuthenticodeSignature -LiteralPath $env:TOLK_VERIFY_FILE
-if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match '(^|, )O=Microsoft Corporation(,|$)') { exit 0 }
-Write-Output "$($s.Status) $($s.SignerCertificate.Subject)"
-exit 1`
-
 // signedByMicrosoft checks path with the system's PowerShell, without a
 // console window popping up from this windowsgui launcher.
 func signedByMicrosoft(path string) error {
 	ps := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", verifyScript)
+	cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodedVerifyScript())
 	cmd.Env = append(os.Environ(), "TOLK_VERIFY_FILE="+path)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
-	out, err := cmd.Output()
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("下载的安装程序没有通过微软签名校验，没有运行它（%s）", strings.TrimSpace(string(out)))
 	}

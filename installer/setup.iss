@@ -20,6 +20,8 @@
 ; 固定链接，下到的是两三 MB 的小安装器，它再从微软下载运行时装上。
 #define WebView2Url "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
 #define WebView2Key "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+; 校验微软签名的 PowerShell 脚本（UTF-16LE 的 base64），和启动器的 verifyScript 一致。
+#define VerifyScript "JABzACAAPQAgAEcAZQB0AC0AQQB1AHQAaABlAG4AdABpAGMAbwBkAGUAUwBpAGcAbgBhAHQAdQByAGUAIAAtAEwAaQB0AGUAcgBhAGwAUABhAHQAaAAgACQAZQBuAHYAOgBUAE8ATABLAF8AVgBFAFIASQBGAFkAXwBGAEkATABFAAoAaQBmACAAKAAkAHMALgBTAHQAYQB0AHUAcwAgAC0AZQBxACAAJwBWAGEAbABpAGQAJwAgAC0AYQBuAGQAIAAkAHMALgBTAGkAZwBuAGUAcgBDAGUAcgB0AGkAZgBpAGMAYQB0AGUALgBTAHUAYgBqAGUAYwB0ACAALQBtAGEAdABjAGgAIAAnACgAXgB8ACwAIAApAE8APQBNAGkAYwByAG8AcwBvAGYAdAAgAEMAbwByAHAAbwByAGEAdABpAG8AbgAoACwAfAAkACkAJwApACAAewAgAGUAeABpAHQAIAAwACAAfQAKAFcAcgBpAHQAZQAtAE8AdQB0AHAAdQB0ACAAIgAkACgAJABzAC4AUwB0AGEAdAB1AHMAKQAgACQAKAAkAHMALgBTAGkAZwBuAGUAcgBDAGUAcgB0AGkAZgBpAGMAYQB0AGUALgBTAHUAYgBqAGUAYwB0ACkAIgAKAGUAeABpAHQAIAAxAA=="
 
 [Setup]
 AppId={{5E76B529-0B3B-4E93-AE4D-DCF0EA7174CE}
@@ -114,24 +116,21 @@ begin
   DownloadPage.ShowBaseNameInsteadOfUrl := True;
 end;
 
-// 放进 PowerShell 单引号字符串：单引号要写两遍。
-function PsQuote(S: String): String;
-begin
-  Result := S;
-  StringChangeEx(Result, '''', '''''', True);
-end;
+// 子进程会继承安装器的环境变量：文件路径这样传给 PowerShell，不拼进脚本。
+function SetEnvironmentVariable(Name: String; Value: String): Boolean;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
 
 // 下载来的文件必须带有效的 Authenticode 签名，且签名者是微软，才会运行：
-// HTTPS 被代理替换了内容时不能照样执行。用系统自带的 PowerShell 检查。
+// HTTPS 被代理替换了内容时不能照样执行。用系统自带的 PowerShell 检查，
+// 脚本和启动器的是同一份（-EncodedCommand，见 cmd/tolk-watch/webview2.go）。
 function SignedByMicrosoft(Path: String): Boolean;
 var
   Code: Integer;
 begin
-  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
-    '$s = Get-AuthenticodeSignature -LiteralPath ''' + PsQuote(Path) + '''; ' +
-    'if ($s.Status -eq ''Valid'' -and $s.SignerCertificate.Subject -match ''(^|, )O=Microsoft Corporation(,|$)'') { exit 0 } else { exit 1 }"',
-    '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  Result := SetEnvironmentVariable('TOLK_VERIFY_FILE', Path) and
+    Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {#VerifyScript}',
+      '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
 
 // 下载微软的小安装器并静默运行；安装器不是用管理员身份运行的，WebView2 装给当前用户。

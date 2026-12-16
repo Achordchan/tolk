@@ -99,3 +99,14 @@ func TestWebView2LinkLive(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The installer checks the bootstrapper with the same script as the launcher.
+func TestInstallerVerifiesTheSameWay(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "installer", "setup.iss"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `#define VerifyScript "`+encodedVerifyScript()+`"`) {
+		t.Fatal("setup.iss VerifyScript differs from verifyScript")
+	}
+}

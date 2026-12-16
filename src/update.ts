@@ -55,6 +55,8 @@ function draw(s: Update) {
   // forced update or the restart itself cannot be waved away.
   $("#ud-later").hidden = s.state === "installing" || (s.force && s.state !== "error" && s.state !== "manual");
   $("#ud-later").textContent = s.state === "error" || s.state === "downloading" ? "关闭" : "稍后";
+  // A download that failed over every route can still be had by hand.
+  $("#ud-site").hidden = s.state !== "error" || !s.download;
   // While downloading, 立即更新 asks for a restart as soon as it is done.
   const install = $<HTMLButtonElement>("#ud-install");
   const waiting = s.state === "downloading" && queued === s.version;
@@ -126,6 +128,13 @@ export async function initUpdate(toast: (m: string) => void) {
       }
     } catch (e) {
       draw({ ...last, state: "error", error: message(e) });
+    }
+  });
+  $("#ud-site").addEventListener("click", async () => {
+    try {
+      await Tolk.openLink(last.download);
+    } catch (e) {
+      toast(message(e));
     }
   });
   // Esc means 稍后, except where the button is hidden.

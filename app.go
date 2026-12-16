@@ -37,7 +37,9 @@ type UpdateState struct {
 	Percent int    `json:"percent"`
 	Error   string `json:"error"`
 	Source  string `json:"source"`
-	// Download is where to get the installer by hand (state manual).
+	// Download is where to get the installer by hand: the installer itself
+	// (state manual), or the website to pick a download route on after the
+	// automatic download failed over every route (state error).
 	Download string `json:"download"`
 }
 
@@ -50,6 +52,10 @@ func installerURL(goos string) string {
 	}
 	return "https://tolk.achord.cn/download/win?via=mirror"
 }
+
+// websiteURL is Tolk's website, where the installer can be downloaded over
+// another route when the automatic download fails (#73).
+const websiteURL = "https://tolk.achord.cn/"
 
 // UpdateChanged is broadcast whenever the update state changes.
 var UpdateChanged = mygo.NewEvent[UpdateState]("updateChanged")
@@ -250,7 +256,7 @@ func downloadUpdate(info *update.Info, install bool) {
 	}
 	if err != nil {
 		Logs.Errorf("下载更新失败：%v", err)
-		setUpdate(UpdateState{State: "error", Version: info.Version, Notes: info.Notes, Force: info.Force, Error: err.Error()})
+		setUpdate(UpdateState{State: "error", Version: info.Version, Notes: info.Notes, Force: info.Force, Error: err.Error(), Download: websiteURL})
 		if !install {
 			// A background download that broke tries again later by itself.
 			time.AfterFunc(30*time.Minute, func() { _, _ = checkUpdate() })

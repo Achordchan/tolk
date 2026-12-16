@@ -1,0 +1,304 @@
+package update
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// pkgBytes is a package whose every byte depends on its place, so a part
+// joined at the wrong offset shows.
+func pkgBytes(n int) []byte {
+	b := make([]byte, n)
+	rand.New(rand.NewSource(1)).Read(b)
+	return b
+}
+
+// rangeLog records the Range header of every request.
+type rangeLog struct {
+	mu     sync.Mutex
+	ranges []string
+}
+
+func (l *rangeLog) add(r *http.Request) {
+	l.mu.Lock()
+	l.ranges = append(l.ranges, r.Header.Get("Range"))
+	l.mu.Unlock()
+}
+
+func (l *rangeLog) get() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.ranges...)
+}
+
+// serve answers like GitHub's file host: whole, or the asked range.
+func serve(data []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+	}
+}
+
+// breakAfter sends n bytes from where the request asks, then drops the line.
+func breakAfter(data []byte, n int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var start int
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-", &start); err == nil {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(data)-1, len(data)))
+			w.Header().Set("Content-Length", fmt.Sprint(len(data)-start))
+			w.WriteHeader(http.StatusPartialContent)
+		} else {
+			w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+		}
+		end := min(start+n, len(data))
+		w.Write(data[start:end])
+		w.(http.Flusher).Flush()
+		time.Sleep(20 * time.Millisecond)
+		panic(http.ErrAbortHandler)
+	}
+}
+
+func resumeChecker(verify func(*Info, string) error) *Checker {
+	c := NewChecker("windows", "1.0.0")
+	c.Origin, c.Mirrors, c.verify = "", nil, verify
+	return c
+}
+
+func sameAs(data []byte) func(*Info, string) error {
+	return func(_ *Info, path string) error {
+		if b, _ := os.ReadFile(path); !bytes.Equal(b, data) {
+			return errors.New("bad package")
+		}
+		return nil
+	}
+}
+
+// A line that drops after some bytes is continued at once from where it
+// stopped, not started over.
+func TestDownloadContinuesBrokenLine(t *testing.T) {
+	data := pkgBytes(4000)
+	var log rangeLog
+	var first atomic.Bool
+	first.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(r)
+		if first.Swap(false) {
+			breakAfter(data, 1500)(w, r)
+			return
+		}
+		serve(data)(w, r)
+	}))
+	defer srv.Close()
+	info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+	path, err := resumeChecker(sameAs(data)).Download(context.Background(), info, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); !bytes.Equal(b, data) {
+		t.Fatal("package differs")
+	}
+	got := log.get()
+	if len(got) != 2 || got[0] != "" || got[1] == "" || got[1] == "bytes=0-" {
+		t.Fatalf("requests %q", got)
+	}
+}
+
+// What an earlier try left is continued by the next one; a part of another
+// version is dropped.
+func TestDownloadContinuesEarlierTry(t *testing.T) {
+	data := pkgBytes(4000)
+	var log rangeLog
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(r)
+		serve(data)(w, r)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "p.zip.part"), data[:1200], 0o600)
+	old := filepath.Join(dir, "old.zip.part")
+	os.WriteFile(old, []byte("old"), 0o600)
+	info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+	path, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); !bytes.Equal(b, data) {
+		t.Fatal("package differs")
+	}
+	if got := log.get(); len(got) != 1 || got[0] != "bytes=1200-" {
+		t.Fatalf("requests %q", got)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatal("part of another version kept")
+	}
+}
+
+// Every try that breaks keeps what it got; the next try finishes the rest.
+func TestDownloadKeepsPartAcrossFailedTries(t *testing.T) {
+	data := pkgBytes(4000)
+	var log rangeLog
+	var broken atomic.Bool
+	broken.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(r)
+		if broken.Load() {
+			breakAfter(data, 300)(w, r)
+			return
+		}
+		serve(data)(w, r)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	c := resumeChecker(sameAs(data))
+	info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+	if _, err := c.Download(context.Background(), info, dir, nil); err == nil {
+		t.Fatal("a line that always drops must fail")
+	}
+	st, err := os.Stat(filepath.Join(dir, "p.zip.part"))
+	if err != nil || st.Size() != 300*(maxResumes+1) {
+		t.Fatalf("part %v %v", st, err)
+	}
+	broken.Store(false)
+	path, err := c.Download(context.Background(), info, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); !bytes.Equal(b, data) {
+		t.Fatal("package differs")
+	}
+	got := log.get()
+	if last := got[len(got)-1]; last != fmt.Sprintf("bytes=%d-", 300*(maxResumes+1)) {
+		t.Fatalf("last request %q", last)
+	}
+}
+
+// A server that does not continue downloads sends the package whole, and
+// that replaces the part.
+func TestDownloadWholeWhenRangeIgnored(t *testing.T) {
+	data := pkgBytes(4000)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(data) }))
+	defer srv.Close()
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "p.zip.part"), []byte("stale part"), 0o600)
+	info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+	path, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); !bytes.Equal(b, data) {
+		t.Fatal("package differs")
+	}
+}
+
+// A refused or mismatched range starts the package over.
+func TestDownloadStartsOverOnBadRange(t *testing.T) {
+	data := pkgBytes(4000)
+	for name, bad := range map[string]http.HandlerFunc{
+		"416": func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusRequestedRangeNotSatisfiable) },
+		"wrong start": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(data)-1, len(data)))
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write(data)
+		},
+		"other size": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Range", "bytes 1200-9999/10000")
+			w.WriteHeader(http.StatusPartialContent)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var log rangeLog
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				log.add(r)
+				if r.Header.Get("Range") != "" {
+					bad(w, r)
+					return
+				}
+				w.Write(data)
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			os.WriteFile(filepath.Join(dir, "p.zip.part"), data[:1200], 0o600)
+			info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+			path, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b, _ := os.ReadFile(path); !bytes.Equal(b, data) {
+				t.Fatal("package differs")
+			}
+			if got := log.get(); len(got) != 2 || got[0] != "bytes=1200-" || got[1] != "" {
+				t.Fatalf("requests %q", got)
+			}
+		})
+	}
+}
+
+// A continued package that fails verification may owe it to the part from
+// before: the same route fetches it once more, whole.
+func TestDownloadRefetchesWholeWhenContinuedPackageFails(t *testing.T) {
+	data := pkgBytes(4000)
+	var log rangeLog
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(r)
+		serve(data)(w, r)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "p.zip.part"), bytes.Repeat([]byte{'x'}, 1200), 0o600) // not this package's bytes
+	info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+	path, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); !bytes.Equal(b, data) {
+		t.Fatal("package differs")
+	}
+	if got := log.get(); len(got) != 2 || got[0] != "bytes=1200-" || got[1] != "" {
+		t.Fatalf("requests %q", got)
+	}
+}
+
+// A part as long as the package (or longer) is not a part of it.
+func TestDownloadDropsPartNotShorterThanPackage(t *testing.T) {
+	data := pkgBytes(4000)
+	var log rangeLog
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(r)
+		serve(data)(w, r)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "p.zip.part"), make([]byte, 5000), 0o600)
+	info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+	if _, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := log.get(); len(got) != 1 || got[0] != "" {
+		t.Fatalf("requests %q", got)
+	}
+}
+
+func TestContentRange(t *testing.T) {
+	for v, want := range map[string][3]int64{
+		"bytes 100-199/200": {100, 200, 1},
+		"bytes 100-199/*":   {100, -1, 1},
+		"bytes 100-99/200":  {0, 0, 0},
+		"bytes 100-200/200": {0, 0, 0},
+		"":                  {0, 0, 0},
+	} {
+		s, total, ok := contentRange(v)
+		if s != want[0] || total != want[1] || ok != (want[2] == 1) {
+			t.Errorf("%q: %d %d %v", v, s, total, ok)
+		}
+	}
+}

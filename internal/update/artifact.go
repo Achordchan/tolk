@@ -30,7 +30,9 @@ func (c *Checker) DownloadArtifact(ctx context.Context, url, digest, dir string,
 	for _, route := range c.rank(ctx, c.routes(url)) {
 		c.logf("插件下载线路：%s", routeName(route, c.Origin))
 		progress("连接下载线路", routeName(route, c.Origin), 0, 0)
-		path, e := c.fetchTo(ctx, route, filepath.Join(dir, "plugin-download"), 0, func(done, total int64) { progress("下载", routeName(route, c.Origin), done, total) })
+		// Not continued: the file name is the same for every plugin.
+		r, e := c.fetchTo(ctx, route, filepath.Join(dir, "plugin-download"), 0, false, func(done, total int64) { progress("下载", routeName(route, c.Origin), done, total) })
+		path := r.path
 		if e == nil {
 			progress("校验", routeName(route, c.Origin), 0, 0)
 			f, openErr := os.Open(path)

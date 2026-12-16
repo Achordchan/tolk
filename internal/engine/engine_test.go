@@ -574,3 +574,58 @@ func TestMicrosoftSwitchKeepsDonePieces(t *testing.T) {
 		t.Fatalf("requests %v, want %v", hits, want)
 	}
 }
+
+// Every piece gets both routes: after the first piece moved to the backup, a
+// second piece the backup fails on goes back to 线路1, which works again.
+func TestMicrosoftEveryPieceGetsBothRoutes(t *testing.T) {
+	var mu sync.Mutex
+	hits := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/translator":
+			w.Write([]byte(`IG:"I" data-iid="D" params_AbusePreventionHelper = [5,"T",3600000];`))
+		case "/ttranslatev3":
+			r.ParseForm()
+			text := r.PostForm.Get("text")
+			mu.Lock()
+			hits["1:"+text[:5]]++
+			mu.Unlock()
+			if strings.HasPrefix(text, "alpha") { // a passing failure on 线路1
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			fmt.Fprintf(w, `[{"translations":[{"text":"%s段","to":"zh-Hans"}]}]`, text[:5])
+		case "/translatetext":
+			var texts []string
+			json.NewDecoder(r.Body).Decode(&texts)
+			mu.Lock()
+			hits["b:"+texts[0][:5]]++
+			mu.Unlock()
+			if strings.HasPrefix(texts[0], "betaa") {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprintf(w, `[{"translations":[{"text":"%s备","to":"zh-Hans"}]}]`, texts[0][:5])
+		}
+	}))
+	defer srv.Close()
+	m := NewMicrosoft()
+	m.EntryURL = srv.URL + "/translator"
+	m.BackupURL = srv.URL + "/translatetext"
+	para := func(w string) string { return strings.TrimSpace(strings.Repeat(w+" ", 900/(len(w)+1))) }
+	text := para("alpha") + "\n" + para("betaa")
+	res, err := m.Translate(context.Background(), text, "英语", "简体中文")
+	if err != nil || res.Text != "alpha备\nbetaa段" || res.Route != "线路1" {
+		t.Fatalf("%q %+v %v", res.Text, res, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := map[string]int{"1:alpha": 1, "b:alpha": 1, "b:betaa": 1, "1:betaa": 1}
+	if fmt.Sprint(hits) != fmt.Sprint(want) {
+		t.Fatalf("requests %v, want %v", hits, want)
+	}
+	// 线路1 answered last, so it is not held back.
+	if time.Now().Before(m.lineOneOffUntil) {
+		t.Fatal("线路1 should not be backed off")
+	}
+}

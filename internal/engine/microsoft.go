@@ -142,13 +142,13 @@ func (m *Microsoft) Translate(ctx context.Context, text, source, target string) 
 	if backupFirst {
 		order = []msRoute{backup, lineOne}
 	}
-	// The text goes in pieces small enough for one request each. A piece that
-	// fails on the current route moves to the other one, and so do the pieces
-	// after it; the pieces already done are kept. Only ctx ending stops the
-	// switch, and then its error is returned as is, so a cancelled
-	// translation reads as context.Canceled, not as a failure.
-	cur := 0
-	failed := map[string]error{}
+	// The text goes in pieces small enough for one request each. Every piece
+	// gets both routes, starting with the one the piece before it answered
+	// on; a piece that fails there is sent to the other one, and the pieces
+	// already done are kept. Only ctx ending stops the switch, and then its
+	// error is returned as is, so a cancelled translation reads as
+	// context.Canceled, not as a failure.
+	pref := 0 // index in order of the route the last piece answered on
 	var parts []chunkPart
 	var detected string
 	for _, chunk := range splitText(text, webChunkLimit) {
@@ -160,9 +160,11 @@ func (m *Microsoft) Translate(ctx context.Context, text, source, target string) 
 		lead := chunk[:len(chunk)-len(strings.TrimLeft(chunk, " \t\r\n"))]
 		trail := chunk[len(strings.TrimRight(chunk, " \t\r\n")):]
 		var res Result
-		for {
-			r := order[cur]
-			last := cur == len(order)-1
+		failed := map[string]error{}
+		for k := range order {
+			i := (pref + k) % len(order)
+			r := order[i]
+			last := k == len(order)-1
 			reqCtx, cancel := ctx, context.CancelFunc(func() {})
 			if !last { // leave the other route its share of the time
 				reqCtx, cancel = firstRouteContext(ctx)
@@ -171,6 +173,7 @@ func (m *Microsoft) Translate(ctx context.Context, text, source, target string) 
 			res, err = r.one(reqCtx, core, sl, tl)
 			cancel()
 			if err == nil {
+				pref = i
 				break
 			}
 			if ctx.Err() != nil {
@@ -185,19 +188,18 @@ func (m *Microsoft) Translate(ctx context.Context, text, source, target string) 
 			if last {
 				return Result{}, fmt.Errorf("微软翻译两条线路都不可用。线路1：%w；备用：%v", failed[routeMain], failed[routeBackup])
 			}
-			cur++
 		}
 		parts = append(parts, chunkPart{lead, strings.TrimSpace(res.Text), trail})
 		if detected == "" {
 			detected = res.Detected
 		}
 	}
-	if order[cur].name == routeMain {
+	if order[pref].name == routeMain {
 		m.mu.Lock()
 		m.lineOneOffUntil = time.Time{}
 		m.mu.Unlock()
 	}
-	return Result{Text: strings.TrimSpace(joinChunks(parts)), Detected: detected, Route: order[cur].name}, nil
+	return Result{Text: strings.TrimSpace(joinChunks(parts)), Detected: detected, Route: order[pref].name}, nil
 }
 
 // msRoute is one of the two routes of 微软翻译 and its one-piece request.

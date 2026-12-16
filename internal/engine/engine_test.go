@@ -167,7 +167,13 @@ func TestMicrosoftRetriesRefusedTokenWithChromeUA(t *testing.T) {
 		case "/ttranslatev3":
 			r.ParseForm()
 			calls++
-			if r.PostForm.Get("token") == "T1" {
+			want := fmt.Sprintf("T%d", calls)
+			if got := r.PostForm.Get("token"); got != want {
+				t.Errorf("request %d sent token %q, want %q", calls, got, want)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if calls == 1 {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}

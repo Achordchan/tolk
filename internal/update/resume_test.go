@@ -382,8 +382,15 @@ func TestDownloadStopsWhenPartCannotBeRemoved(t *testing.T) {
 	defer srv.Close()
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "p.zip.part"), data[:1200], 0o600)
-	os.Chmod(dir, 0o500)
+	probe := filepath.Join(dir, "probe")
+	os.WriteFile(probe, nil, 0o600)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Skip(err)
+	}
 	defer os.Chmod(dir, 0o700)
+	if os.Remove(probe) == nil {
+		t.Skip("this account removes files in a read-only folder (root)")
+	}
 	info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
 	if _, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil); err == nil || !strings.Contains(err.Error(), "删不掉") {
 		t.Fatalf("err %v", err)
@@ -413,5 +420,70 @@ func TestDropOtherPartsTakesPathLiterally(t *testing.T) {
 	}
 	if _, err := os.Stat(keep); err != nil {
 		t.Fatal("removed the part being fetched")
+	}
+}
+
+// A route that sends the package whole over a longer part from before, and
+// drops early, leaves that part as it was; one that gets further replaces it.
+func TestDownloadWholeAnswerKeepsLongerPart(t *testing.T) {
+	data := pkgBytes(4000)
+	for _, tc := range []struct {
+		name     string
+		dropAt   int
+		wantPart int
+	}{{"drops before the part's end", 1000, 3000}, {"gets further", 3500, 3500}} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+				w.Write(data[:tc.dropAt]) // whole, Range or not
+				w.(http.Flusher).Flush()
+				time.Sleep(20 * time.Millisecond)
+				panic(http.ErrAbortHandler)
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			part := filepath.Join(dir, "p.zip.part")
+			os.WriteFile(part, data[:3000], 0o600)
+			info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+			if _, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil); err == nil {
+				t.Fatal("a route that always drops must fail")
+			}
+			b, err := os.ReadFile(part)
+			if err != nil || !bytes.Equal(b, data[:tc.wantPart]) {
+				t.Fatalf("part is %d bytes, want %d (%v)", len(b), tc.wantPart, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "p.zip.whole.part")); !os.IsNotExist(err) {
+				t.Fatal("whole answer's file left behind")
+			}
+		})
+	}
+}
+
+// A proxy handing out tiny pieces gets maxRanges of them, then the next route
+// takes over from what came.
+func TestDownloadBoundsTinyRanges(t *testing.T) {
+	data := pkgBytes(4000)
+	var log rangeLog
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(r)
+		var start int
+		fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-", &start)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start, len(data)))
+		w.Header().Set("Content-Length", "1")
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(data[start : start+1])
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "p.zip.part"), data[:100], 0o600)
+	info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+	if _, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil); err == nil || !strings.Contains(err.Error(), "一小段") {
+		t.Fatalf("err %v", err)
+	}
+	if n := len(log.get()); n != maxRanges {
+		t.Fatalf("%d requests, want %d", n, maxRanges)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "p.zip.part")); !bytes.Equal(b, data[:100+maxRanges]) {
+		t.Fatalf("part is %d bytes", len(b))
 	}
 }

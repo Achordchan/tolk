@@ -95,6 +95,11 @@ const maxResumes = 5
 // of the package's end: some proxies send a large file in pieces.
 var errMoreToFetch = errors.New("这段已下完，还要接着要下一段")
 
+// maxRanges bounds how many such pieces one route gets in a row: a proxy
+// that hands out tiny ones must not hold the download forever. What came is
+// kept for the next route.
+const maxRanges = 64
+
 // routeDownload fetches over one route. A route that breaks after the part
 // grew is continued at once, up to maxResumes times; one that breaks without
 // adding anything is left for the next route. A range answer that ends short
@@ -102,7 +107,7 @@ var errMoreToFetch = errors.New("这段已下完，还要接着要下一段")
 // long as each one adds to the part. continued says whether the result
 // started from bytes that were there before this route began.
 func (c *Checker) routeDownload(ctx context.Context, u, name, dest string, want int64, progress func(done, total int64)) (path string, continued bool, err error) {
-	breaks := 0
+	breaks, pieces := 0, 0
 	for first := true; ; first = false {
 		r, err := c.fetchTo(ctx, u, dest, want, true, progress)
 		if first {
@@ -111,7 +116,11 @@ func (c *Checker) routeDownload(ctx context.Context, u, name, dest string, want 
 		if err == nil || !r.progressed || ctx.Err() != nil {
 			return r.path, continued, err
 		}
-		if !errors.Is(err, errMoreToFetch) {
+		if errors.Is(err, errMoreToFetch) {
+			if pieces++; pieces >= maxRanges {
+				return "", continued, fmt.Errorf("这条线路每次只给一小段，%d 段后还没下完", maxRanges)
+			}
+		} else {
 			if breaks >= maxResumes {
 				return r.path, continued, err
 			}
@@ -231,11 +240,18 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 	if size > 0 {
 		total = size
 	}
+	// out is where this answer goes. Sent whole over a part from before, it
+	// goes to a file of its own, which takes the part's place only once it
+	// is longer: a route that drops early must not cost what another got.
+	out := tmp
+	if before > 0 && have == 0 {
+		out = dest + ".whole" + partSuffix
+	}
 	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
 	if have > 0 {
 		flags = os.O_WRONLY | os.O_APPEND
 	}
-	f, err := os.OpenFile(tmp, flags, 0o600)
+	f, err := os.OpenFile(out, flags, 0o600)
 	if err != nil {
 		return fetchResult{}, err
 	}
@@ -247,7 +263,7 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 			done += int64(n)
 			if done > maxPackageBytes || (want > 0 && done > want) {
 				f.Close()
-				os.Remove(tmp)
+				os.Remove(out)
 				if done > maxPackageBytes {
 					return fetchResult{}, errors.New("更新包体积过大")
 				}
@@ -255,7 +271,7 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 			}
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				f.Close()
-				os.Remove(tmp)
+				os.Remove(out)
 				return fetchResult{}, werr
 			}
 			if progress != nil {
@@ -267,18 +283,26 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 		}
 		if rerr != nil {
 			f.Close()
-			if !resume {
-				os.Remove(tmp)
-			}
 			// Only a part that grew is worth continuing at once: a route
 			// that sends it whole and drops at the same place again has
 			// not got any further.
 			res.progressed = done > before
+			switch {
+			case !resume:
+				os.Remove(out)
+			case out != tmp && res.progressed:
+				if os.Rename(out, tmp) != nil {
+					os.Remove(out)
+					res.progressed = false
+				}
+			case out != tmp:
+				os.Remove(out) // shorter than the part from before: keep that
+			}
 			return res, rerr
 		}
 	}
 	if err := f.Close(); err != nil {
-		os.Remove(tmp)
+		os.Remove(out)
 		return fetchResult{}, err
 	}
 	if rangeEnd >= 0 && done == rangeEnd+1 && size > 0 && done < size {
@@ -288,12 +312,15 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 		return res, errMoreToFetch
 	}
 	if want > 0 && done != want {
-		os.Remove(tmp)
+		os.Remove(out)
 		return fetchResult{}, errSizeMismatch
 	}
-	if err := os.Rename(tmp, dest); err != nil {
-		os.Remove(tmp)
+	if err := os.Rename(out, dest); err != nil {
+		os.Remove(out)
 		return fetchResult{}, err
+	}
+	if out != tmp {
+		os.Remove(tmp) // the package came whole; the old part is no use now
 	}
 	res.path = dest
 	return res, nil

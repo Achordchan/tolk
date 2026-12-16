@@ -519,3 +519,58 @@ func TestMicrosoftLongTextKeepsLineOne(t *testing.T) {
 		t.Fatalf("%+v %v", res, err)
 	}
 }
+
+// When a later piece fails, only that piece and the ones after it move to the
+// other route: the pieces already translated are kept, not sent again.
+func TestMicrosoftSwitchKeepsDonePieces(t *testing.T) {
+	var mu sync.Mutex
+	hits := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/translator":
+			w.Write([]byte(`IG:"I" data-iid="D" params_AbusePreventionHelper = [5,"T",3600000];`))
+		case "/ttranslatev3":
+			r.ParseForm()
+			text := r.PostForm.Get("text")
+			mu.Lock()
+			hits["1:"+text[:5]]++
+			mu.Unlock()
+			if strings.HasPrefix(text, "gamma") {
+				<-r.Context().Done() // the last piece hangs on 线路1
+				return
+			}
+			fmt.Fprintf(w, `[{"detectedLanguage":{"language":"en"},"translations":[{"text":"%s段","to":"zh-Hans"}]}]`, text[:5])
+		case "/translatetext":
+			var texts []string
+			json.NewDecoder(r.Body).Decode(&texts)
+			mu.Lock()
+			hits["b:"+texts[0][:5]]++
+			mu.Unlock()
+			fmt.Fprintf(w, `[{"translations":[{"text":"%s备","to":"zh-Hans"}]}]`, texts[0][:5])
+		}
+	}))
+	defer srv.Close()
+	m := NewMicrosoft()
+	m.EntryURL = srv.URL + "/translator"
+	m.BackupURL = srv.URL + "/translatetext"
+	para := func(w string) string { return strings.TrimSpace(strings.Repeat(w+" ", 900/(len(w)+1))) }
+	text := strings.Join([]string{para("alpha"), para("betaa"), para("gamma")}, "\n")
+	if n := len(splitText(text, webChunkLimit)); n != 3 {
+		t.Fatalf("%d pieces", n)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	res, err := m.Translate(ctx, text, Auto, "简体中文")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Text != "alpha段\nbetaa段\ngamma备" || res.Route != "备用" || res.Detected != "en" {
+		t.Fatalf("%q %+v", res.Text, res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := map[string]int{"1:alpha": 1, "1:betaa": 1, "1:gamma": 1, "b:gamma": 1}
+	if fmt.Sprint(hits) != fmt.Sprint(want) {
+		t.Fatalf("requests %v, want %v", hits, want)
+	}
+}

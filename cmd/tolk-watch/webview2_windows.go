@@ -98,7 +98,13 @@ const manualWebView2 = "点「确定」会打开微软的下载地址，请手�
 func signedByMicrosoft(path string) error {
 	ps := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 	cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodedVerifyScript())
-	cmd.Env = append(os.Environ(), "TOLK_VERIFY_FILE="+path)
+	cmd.Env = []string{"TOLK_VERIFY_FILE=" + path}
+	for _, kv := range os.Environ() {
+		// Windows PowerShell builds its own module path; PowerShell 7's breaks it.
+		if !strings.HasPrefix(strings.ToUpper(kv), "PSMODULEPATH=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	out, err := cmd.CombinedOutput()
 	if err != nil {

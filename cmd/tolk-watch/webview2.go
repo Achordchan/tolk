@@ -87,8 +87,11 @@ func fetchBootstrapper(ctx context.Context, client *http.Client, u, dest string)
 // Authenticode signature by Microsoft: what came over HTTPS is still checked
 // before it runs, in case a proxy replaced it. The installer runs the same
 // script (TestInstallerVerifiesTheSameWay); the path goes in the environment,
-// never into the script.
-const verifyScript = "$s = Get-AuthenticodeSignature -LiteralPath $env:TOLK_VERIFY_FILE\n" +
+// never into the script. The module is loaded from this PowerShell's own
+// folder: a PSModulePath left by PowerShell 7 would otherwise load 7's copy,
+// which Windows PowerShell cannot.
+const verifyScript = "Import-Module (Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1')\n" +
+	"$s = Get-AuthenticodeSignature -LiteralPath $env:TOLK_VERIFY_FILE\n" +
 	"if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match '(^|, )O=Microsoft Corporation(,|$)') { exit 0 }\n" +
 	"Write-Output \"$($s.Status) $($s.SignerCertificate.Subject)\"\n" +
 	"exit 1"

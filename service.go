@@ -37,6 +37,7 @@ type TranslateResult struct {
 	Text       string `json:"text"`
 	Detected   string `json:"detected"`
 	Engine     string `json:"engine"`
+	Route      string `json:"route"` // endpoint that answered: 微软翻译 "线路1" or "备用", else empty
 	DurationMs int64  `json:"durationMs"`
 }
 
@@ -169,7 +170,7 @@ func runEngineOnce(parent context.Context, eng engine.Engine, api, text, source,
 		if err != nil {
 			return TranslateResult{}, err
 		}
-		return TranslateResult{Text: res.Text, Detected: res.Detected, Engine: api, DurationMs: time.Since(start).Milliseconds()}, nil
+		return TranslateResult{Text: res.Text, Detected: res.Detected, Engine: api, Route: res.Route, DurationMs: time.Since(start).Milliseconds()}, nil
 	}
 	token := fmt.Sprintf("[[TOLK_NL_%x]]", time.Now().UnixNano())
 	res, err := eng.Translate(ctx, strings.ReplaceAll(text, "\n", " "+token+" "), source, target)
@@ -177,7 +178,7 @@ func runEngineOnce(parent context.Context, eng engine.Engine, api, text, source,
 		return TranslateResult{}, err
 	}
 	out := strings.ReplaceAll(strings.ReplaceAll(res.Text, " "+token+" ", "\n"), token, "\n")
-	return TranslateResult{Text: out, Detected: res.Detected, Engine: api, DurationMs: time.Since(start).Milliseconds()}, nil
+	return TranslateResult{Text: out, Detected: res.Detected, Engine: api, Route: res.Route, DurationMs: time.Since(start).Milliseconds()}, nil
 }
 
 // Engines are kept between translations: rebuilding one per request threw

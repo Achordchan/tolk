@@ -2,7 +2,10 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -146,8 +149,9 @@ func TestMicrosoftWebMode(t *testing.T) {
 	defer srv.Close()
 	m := NewMicrosoft()
 	m.EntryURL = srv.URL + "/translator"
+	m.BackupURL = srv.URL + "/translatetext"
 	res, err := m.Translate(context.Background(), "hello", Auto, "简体中文")
-	if err != nil || res.Text != "你好" || res.Detected != "en" || calls != 1 {
+	if err != nil || res.Text != "你好" || res.Detected != "en" || res.Route != "线路1" || calls != 1 {
 		t.Fatalf("got %+v, %v, calls %d", res, err, calls)
 	}
 }
@@ -183,6 +187,7 @@ func TestMicrosoftRetriesRefusedTokenWithChromeUA(t *testing.T) {
 	defer srv.Close()
 	m := NewMicrosoft()
 	m.EntryURL = srv.URL + "/translator"
+	m.BackupURL = srv.URL + "/translatetext"
 	res, err := m.Translate(context.Background(), "hello", "英语", "简体中文")
 	if err != nil || res.Text != "你好" || pages != 2 || calls != 2 {
 		t.Fatalf("got %+v, %v, pages %d calls %d", res, err, pages, calls)
@@ -200,9 +205,99 @@ func TestMicrosoftForbiddenDoesNotMentionAPIKey(t *testing.T) {
 	defer srv.Close()
 	m := NewMicrosoft()
 	m.EntryURL = srv.URL + "/translator"
+	m.BackupURL = srv.URL + "/translatetext"
 	_, err := m.Translate(context.Background(), "hello", "英语", "简体中文")
-	if err == nil || !strings.Contains(err.Error(), "HTTP 403") || strings.Contains(err.Error(), "API Key") {
+	if err == nil || !strings.Contains(err.Error(), "两条线路都不可用") || !strings.Contains(err.Error(), "HTTP 403") ||
+		strings.Contains(err.Error(), "API Key") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// microsoftRoutes serves 线路1 (/translator, /ttranslatev3) and the backup
+// (/translatetext); lineOne and backup say whether each one answers.
+func microsoftRoutes(t *testing.T, lineOne, backup *bool, hits map[string]int) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits[r.URL.Path]++
+		switch r.URL.Path {
+		case "/translator":
+			w.Write([]byte(`IG:"I" data-iid="D" params_AbusePreventionHelper = [5,"T",3600000];`))
+		case "/ttranslatev3":
+			if !*lineOne {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Write([]byte(`[{"detectedLanguage":{"language":"en"},"translations":[{"text":"线路一","to":"zh-Hans"}]}]`))
+		case "/translatetext":
+			if !*backup {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			q := r.URL.Query()
+			var texts []string
+			if r.Header.Get("Content-Type") != "application/json" || json.NewDecoder(r.Body).Decode(&texts) != nil ||
+				len(texts) != 1 || texts[0] != "hello" || q.Get("to") != "zh-Hans" || q.Get("from") != "" {
+				t.Errorf("backup request %v %q %v", q, r.Header.Get("Content-Type"), texts)
+			}
+			w.Write([]byte(`[{"detectedLanguage":{"language":"en","score":1.0},"translations":[{"text":"备用的","to":"zh-Hans"}]}]`))
+		}
+	}))
+}
+
+// When 线路1 fails the same text goes to the backup, the backup stays first
+// for a while, and 线路1 comes back once that time is over.
+func TestMicrosoftFallsBackToBackupRoute(t *testing.T) {
+	lineOne, backup := false, true
+	hits := map[string]int{}
+	srv := microsoftRoutes(t, &lineOne, &backup, hits)
+	defer srv.Close()
+	m := NewMicrosoft()
+	m.EntryURL = srv.URL + "/translator"
+	m.BackupURL = srv.URL + "/translatetext"
+	ctx := context.Background()
+
+	res, err := m.Translate(ctx, "hello", Auto, "简体中文")
+	if err != nil || res.Text != "备用的" || res.Route != "备用" || res.Detected != "en" {
+		t.Fatalf("first: %+v %v", res, err)
+	}
+	// 线路1 fixed itself, but the backup is still tried first.
+	lineOne = true
+	before := hits["/ttranslatev3"]
+	res, err = m.Translate(ctx, "hello", Auto, "简体中文")
+	if err != nil || res.Route != "备用" || hits["/ttranslatev3"] != before {
+		t.Fatalf("second: %+v %v, 线路1 hits %d -> %d", res, err, before, hits["/ttranslatev3"])
+	}
+	// The backup failing while it goes first still reaches 线路1.
+	backup = false
+	res, err = m.Translate(ctx, "hello", Auto, "简体中文")
+	if err != nil || res.Route != "线路1" || res.Text != "线路一" {
+		t.Fatalf("third: %+v %v", res, err)
+	}
+	// 线路1 answered, so it is first again.
+	backup = true
+	before = hits["/translatetext"]
+	res, err = m.Translate(ctx, "hello", Auto, "简体中文")
+	if err != nil || res.Route != "线路1" || hits["/translatetext"] != before {
+		t.Fatalf("fourth: %+v %v", res, err)
+	}
+}
+
+func TestMicrosoftBackupWaitsOutItsTime(t *testing.T) {
+	lineOne, backup := false, true
+	hits := map[string]int{}
+	srv := microsoftRoutes(t, &lineOne, &backup, hits)
+	defer srv.Close()
+	m := NewMicrosoft()
+	m.EntryURL = srv.URL + "/translator"
+	m.BackupURL = srv.URL + "/translatetext"
+	if res, err := m.Translate(context.Background(), "hello", Auto, "简体中文"); err != nil || res.Route != "备用" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	lineOne = true
+	m.mu.Lock()
+	m.lineOneOffUntil = time.Now().Add(-time.Second) // the backoff is over
+	m.mu.Unlock()
+	if res, err := m.Translate(context.Background(), "hello", Auto, "简体中文"); err != nil || res.Route != "线路1" {
+		t.Fatalf("%+v %v", res, err)
 	}
 }
 
@@ -324,5 +419,213 @@ func TestBuiltinQueuedRequestRespectsFreshCooldown(t *testing.T) {
 	wg.Wait()
 	if calls != 1 || errs[0] == nil || errs[1] == nil {
 		t.Fatalf("queued request must not hit DeepLX during the cooldown: calls=%d errs=%v", calls, errs)
+	}
+}
+
+// A translation cancelled while the backup works returns context.Canceled,
+// whether the backup went first or came after 线路1 failed.
+func TestMicrosoftCancelDuringBackupIsCanceled(t *testing.T) {
+	for _, backupFirst := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(context.Background())
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/translator":
+				w.Write([]byte(`IG:"I" data-iid="D" params_AbusePreventionHelper = [5,"T",3600000];`))
+			case "/ttranslatev3":
+				w.WriteHeader(http.StatusForbidden)
+			case "/translatetext":
+				io.Copy(io.Discard, r.Body) // lets the server notice the client hang up
+				cancel()                    // a newer translation replaced this one
+				<-r.Context().Done()
+			}
+		}))
+		m := NewMicrosoft()
+		m.EntryURL = srv.URL + "/translator"
+		m.BackupURL = srv.URL + "/translatetext"
+		if backupFirst {
+			m.lineOneOffUntil = time.Now().Add(time.Minute)
+		}
+		_, err := m.Translate(ctx, "hello", Auto, "简体中文")
+		if !errors.Is(err, context.Canceled) || strings.Contains(fmt.Sprint(err), "两条线路") {
+			t.Errorf("backupFirst=%v: err = %v", backupFirst, err)
+		}
+		srv.Close()
+		cancel()
+	}
+}
+
+// A hung 线路1 does not use up the whole time: the backup still answers
+// before the deadline, and the backup goes first afterwards.
+func TestMicrosoftHungLineOneLeavesBackupTime(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/translator":
+			<-r.Context().Done() // the page never comes
+		case "/translatetext":
+			w.Write([]byte(`[{"translations":[{"text":"备用的","to":"zh-Hans"}]}]`))
+		}
+	}))
+	defer srv.Close()
+	m := NewMicrosoft()
+	m.EntryURL = srv.URL + "/translator"
+	m.BackupURL = srv.URL + "/translatetext"
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	res, err := m.Translate(ctx, "hello", Auto, "简体中文")
+	if err != nil || res.Route != "备用" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	m.mu.Lock()
+	off := m.lineOneOffUntil
+	m.mu.Unlock()
+	if !time.Now().Before(off) {
+		t.Fatal("线路1 should be backed off after timing out")
+	}
+}
+
+// A long text whose chunks together outlast the first route's bound still
+// finishes on 线路1 when it fits the caller's deadline: the bound is per chunk.
+func TestMicrosoftLongTextKeepsLineOne(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/translator":
+			w.Write([]byte(`IG:"I" data-iid="D" params_AbusePreventionHelper = [5,"T",3600000];`))
+		case "/ttranslatev3":
+			r.ParseForm()
+			select {
+			case <-time.After(600 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			w.Write([]byte(`[{"translations":[{"text":"段","to":"zh-Hans"}]}]`))
+		case "/translatetext":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	m := NewMicrosoft()
+	m.EntryURL = srv.URL + "/translator"
+	m.BackupURL = srv.URL + "/translatetext"
+	para := strings.Repeat("word ", 180) // 900 characters: one chunk each
+	text := strings.Join([]string{para, para, para, para}, "\n")
+	if n := len(splitText(text, webChunkLimit)); n != 4 {
+		t.Fatalf("%d chunks", n)
+	}
+	// 4 × 600ms = 2.4s: past a 2s bound on the whole text, inside 3s.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := m.Translate(ctx, text, "英语", "简体中文")
+	if err != nil || res.Route != "线路1" || strings.Count(res.Text, "段") != 4 {
+		t.Fatalf("%+v %v", res, err)
+	}
+}
+
+// When a later piece fails, only that piece and the ones after it move to the
+// other route: the pieces already translated are kept, not sent again.
+func TestMicrosoftSwitchKeepsDonePieces(t *testing.T) {
+	var mu sync.Mutex
+	hits := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/translator":
+			w.Write([]byte(`IG:"I" data-iid="D" params_AbusePreventionHelper = [5,"T",3600000];`))
+		case "/ttranslatev3":
+			r.ParseForm()
+			text := r.PostForm.Get("text")
+			mu.Lock()
+			hits["1:"+text[:5]]++
+			mu.Unlock()
+			if strings.HasPrefix(text, "gamma") {
+				<-r.Context().Done() // the last piece hangs on 线路1
+				return
+			}
+			fmt.Fprintf(w, `[{"detectedLanguage":{"language":"en"},"translations":[{"text":"%s段","to":"zh-Hans"}]}]`, text[:5])
+		case "/translatetext":
+			var texts []string
+			json.NewDecoder(r.Body).Decode(&texts)
+			mu.Lock()
+			hits["b:"+texts[0][:5]]++
+			mu.Unlock()
+			fmt.Fprintf(w, `[{"translations":[{"text":"%s备","to":"zh-Hans"}]}]`, texts[0][:5])
+		}
+	}))
+	defer srv.Close()
+	m := NewMicrosoft()
+	m.EntryURL = srv.URL + "/translator"
+	m.BackupURL = srv.URL + "/translatetext"
+	para := func(w string) string { return strings.TrimSpace(strings.Repeat(w+" ", 900/(len(w)+1))) }
+	text := strings.Join([]string{para("alpha"), para("betaa"), para("gamma")}, "\n")
+	if n := len(splitText(text, webChunkLimit)); n != 3 {
+		t.Fatalf("%d pieces", n)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	res, err := m.Translate(ctx, text, Auto, "简体中文")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Text != "alpha段\nbetaa段\ngamma备" || res.Route != "备用" || res.Detected != "en" {
+		t.Fatalf("%q %+v", res.Text, res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := map[string]int{"1:alpha": 1, "1:betaa": 1, "1:gamma": 1, "b:gamma": 1}
+	if fmt.Sprint(hits) != fmt.Sprint(want) {
+		t.Fatalf("requests %v, want %v", hits, want)
+	}
+}
+
+// Every piece gets both routes: after the first piece moved to the backup, a
+// second piece the backup fails on goes back to 线路1, which works again.
+func TestMicrosoftEveryPieceGetsBothRoutes(t *testing.T) {
+	var mu sync.Mutex
+	hits := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/translator":
+			w.Write([]byte(`IG:"I" data-iid="D" params_AbusePreventionHelper = [5,"T",3600000];`))
+		case "/ttranslatev3":
+			r.ParseForm()
+			text := r.PostForm.Get("text")
+			mu.Lock()
+			hits["1:"+text[:5]]++
+			mu.Unlock()
+			if strings.HasPrefix(text, "alpha") { // a passing failure on 线路1
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			fmt.Fprintf(w, `[{"translations":[{"text":"%s段","to":"zh-Hans"}]}]`, text[:5])
+		case "/translatetext":
+			var texts []string
+			json.NewDecoder(r.Body).Decode(&texts)
+			mu.Lock()
+			hits["b:"+texts[0][:5]]++
+			mu.Unlock()
+			if strings.HasPrefix(texts[0], "betaa") {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprintf(w, `[{"translations":[{"text":"%s备","to":"zh-Hans"}]}]`, texts[0][:5])
+		}
+	}))
+	defer srv.Close()
+	m := NewMicrosoft()
+	m.EntryURL = srv.URL + "/translator"
+	m.BackupURL = srv.URL + "/translatetext"
+	para := func(w string) string { return strings.TrimSpace(strings.Repeat(w+" ", 900/(len(w)+1))) }
+	text := para("alpha") + "\n" + para("betaa")
+	res, err := m.Translate(context.Background(), text, "英语", "简体中文")
+	if err != nil || res.Text != "alpha备\nbetaa段" || res.Route != "线路1" {
+		t.Fatalf("%q %+v %v", res.Text, res, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := map[string]int{"1:alpha": 1, "b:alpha": 1, "b:betaa": 1, "1:betaa": 1}
+	if fmt.Sprint(hits) != fmt.Sprint(want) {
+		t.Fatalf("requests %v, want %v", hits, want)
+	}
+	// 线路1 answered last, so it is not held back.
+	if time.Now().Before(m.lineOneOffUntil) {
+		t.Fatal("线路1 should not be backed off")
 	}
 }

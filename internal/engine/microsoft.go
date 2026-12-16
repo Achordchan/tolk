@@ -37,10 +37,45 @@ const (
 	browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 )
 
-// Microsoft uses the free Bing translator web endpoint. There is no key mode.
+// The two routes of 微软翻译, as the main window names them.
+const (
+	routeMain   = "线路1"
+	routeBackup = "备用"
+)
+
+// lineOneBackoff: after 线路1 failed, go to the backup first for a while
+// instead of paying a failed round trip (often a page download) every time.
+const lineOneBackoff = 10 * time.Minute
+
+// secondRouteReserve is the most time held back from the route tried first,
+// so a hung one still leaves the other room to answer.
+const secondRouteReserve = 10 * time.Second
+
+// firstRouteContext bounds one request of the route tried first: with a
+// deadline on ctx, a third of what is left (at most secondRouteReserve) stays
+// for the other one. It is taken again for every piece, so a long text whose
+// pieces together outlast the first bound still finishes on its route.
+func firstRouteContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	reserve := time.Until(dl) / 3
+	if reserve > secondRouteReserve {
+		reserve = secondRouteReserve
+	}
+	return context.WithDeadline(ctx, dl.Add(-reserve))
+}
+
+// Microsoft uses free Microsoft endpoints; there is no key mode. 线路1 is the
+// Bing translator web page and its ttranslatev3 endpoint, which need a token
+// read from the page. The backup is the endpoint Edge's built-in translator
+// calls, which needs no token or cookie. When 线路1 fails, the same text goes
+// to the backup.
 type Microsoft struct {
-	Client   *http.Client
-	EntryURL string
+	Client    *http.Client
+	EntryURL  string
+	BackupURL string
 
 	mu      sync.Mutex
 	host    string
@@ -48,19 +83,32 @@ type Microsoft struct {
 	key     int64
 	token   string
 	expires time.Time
+	// lineOneOffUntil: until then the backup is tried before 线路1.
+	lineOneOffUntil time.Time
 }
 
 // NewMicrosoft returns the free web-mode engine.
 func NewMicrosoft() *Microsoft {
 	jar, _ := cookiejar.New(nil)
 	return &Microsoft{
-		Client:   &http.Client{Timeout: 20 * time.Second, Jar: jar},
-		EntryURL: "https://www.bing.com/translator",
+		Client:    &http.Client{Timeout: 20 * time.Second, Jar: jar},
+		EntryURL:  "https://www.bing.com/translator",
+		BackupURL: "https://edge.microsoft.com/translate/translatetext",
 	}
 }
 
-// Warm fetches the web token if it is missing or old and keeps the connection open.
+// Warm gets the route the next translation will use ready: for 线路1 it
+// fetches the web token if it is missing or old and keeps the connection open.
 func (m *Microsoft) Warm(ctx context.Context) error {
+	m.mu.Lock()
+	backupFirst := time.Now().Before(m.lineOneOffUntil)
+	m.mu.Unlock()
+	if backupFirst {
+		if strings.HasPrefix(m.BackupURL, "http://") {
+			return nil // tests
+		}
+		return warmHost(ctx, m.Client, m.BackupURL)
+	}
 	if err := m.refresh(ctx, false); err != nil {
 		return err
 	}
@@ -85,10 +133,25 @@ func (m *Microsoft) Translate(ctx context.Context, text, source, target string) 
 	if !ok {
 		return Result{}, unsupported("微软翻译", "源", source)
 	}
-	limit, one := webChunkLimit, m.webChunk
+	m.mu.Lock()
+	backupFirst := time.Now().Before(m.lineOneOffUntil)
+	m.mu.Unlock()
+	lineOne := msRoute{routeMain, m.webChunk}
+	backup := msRoute{routeBackup, m.backupChunk}
+	order := []msRoute{lineOne, backup}
+	if backupFirst {
+		order = []msRoute{backup, lineOne}
+	}
+	// The text goes in pieces small enough for one request each. Every piece
+	// gets both routes, starting with the one the piece before it answered
+	// on; a piece that fails there is sent to the other one, and the pieces
+	// already done are kept. Only ctx ending stops the switch, and then its
+	// error is returned as is, so a cancelled translation reads as
+	// context.Canceled, not as a failure.
+	pref := 0 // index in order of the route the last piece answered on
 	var parts []chunkPart
 	var detected string
-	for _, chunk := range splitText(text, limit) {
+	for _, chunk := range splitText(text, webChunkLimit) {
 		core := strings.TrimSpace(chunk)
 		if core == "" {
 			parts = append(parts, chunkPart{"", chunk, ""})
@@ -96,19 +159,86 @@ func (m *Microsoft) Translate(ctx context.Context, text, source, target string) 
 		}
 		lead := chunk[:len(chunk)-len(strings.TrimLeft(chunk, " \t\r\n"))]
 		trail := chunk[len(strings.TrimRight(chunk, " \t\r\n")):]
-		res, err := one(ctx, core, sl, tl)
-		if err != nil {
-			return Result{}, err
+		var res Result
+		failed := map[string]error{}
+		for k := range order {
+			i := (pref + k) % len(order)
+			r := order[i]
+			last := k == len(order)-1
+			reqCtx, cancel := ctx, context.CancelFunc(func() {})
+			if !last { // leave the other route its share of the time
+				reqCtx, cancel = firstRouteContext(ctx)
+			}
+			var err error
+			res, err = r.one(reqCtx, core, sl, tl)
+			cancel()
+			if err == nil {
+				pref = i
+				break
+			}
+			if ctx.Err() != nil {
+				return Result{}, ctx.Err()
+			}
+			failed[r.name] = err
+			if r.name == routeMain {
+				m.mu.Lock()
+				m.lineOneOffUntil = time.Now().Add(lineOneBackoff)
+				m.mu.Unlock()
+			}
+			if last {
+				return Result{}, fmt.Errorf("微软翻译两条线路都不可用。线路1：%w；备用：%v", failed[routeMain], failed[routeBackup])
+			}
 		}
 		parts = append(parts, chunkPart{lead, strings.TrimSpace(res.Text), trail})
 		if detected == "" {
 			detected = res.Detected
 		}
 	}
-	return Result{Text: strings.TrimSpace(joinChunks(parts)), Detected: detected}, nil
+	if order[pref].name == routeMain {
+		m.mu.Lock()
+		m.lineOneOffUntil = time.Time{}
+		m.mu.Unlock()
+	}
+	return Result{Text: strings.TrimSpace(joinChunks(parts)), Detected: detected, Route: order[pref].name}, nil
 }
 
-// ---- web mode ----
+// msRoute is one of the two routes of 微软翻译 and its one-piece request.
+type msRoute struct {
+	name string
+	one  func(ctx context.Context, text, sl, tl string) (Result, error)
+}
+
+// ---- backup route ----
+
+// backupChunk translates one piece through the endpoint Edge's built-in
+// translator uses. It takes a JSON array of texts and answers like
+// ttranslatev3, one entry per text; an empty from asks it to detect.
+func (m *Microsoft) backupChunk(ctx context.Context, text, sl, tl string) (Result, error) {
+	if sl == "auto-detect" {
+		sl = ""
+	}
+	body, _ := json.Marshal([]string{text})
+	endpoint := m.BackupURL + "?" + url.Values{"from": {sl}, "to": {tl}, "isEnterpriseClient": {"false"}}.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return Result{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", browserUA)
+	resp, err := m.Client.Do(req)
+	if err != nil {
+		return Result{}, fmt.Errorf("无法连接到微软翻译备用线路，请检查网络连接或代理设置")
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return Result{}, statusError("微软翻译备用线路", resp.StatusCode)
+	}
+	res, _, err := parseMicrosoft(b)
+	return res, err
+}
+
+// ---- web mode (线路1) ----
 
 func parseWebPage(html string) (ig, iid string, key int64, token string, expiry time.Duration, err error) {
 	a, b, c := igRe.FindStringSubmatch(html), iidRe.FindStringSubmatch(html), paramsRe.FindStringSubmatch(html)

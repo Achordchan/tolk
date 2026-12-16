@@ -148,6 +148,22 @@ func main() {
 		if headline == "" {
 			headline = crashDiagnostic(logs.partial, "")
 		}
+		if webView2Missing(headline) {
+			// This Windows lacks the runtime Tolk's windows need (#74): not a
+			// crash to report. Offer to install it, then start Tolk again.
+			logs.mu.Unlock()
+			cancel()
+			_ = os.Remove(logPath)
+			if offerWebView2(os.Getenv(webView2Tried) != "") {
+				again := exec.Command(exe, os.Args[1:]...)
+				again.Env = append(os.Environ(), webView2Tried+"=1")
+				prepare(again)
+				if err := again.Start(); err != nil {
+					relaunchFailed(err)
+				}
+			}
+			return
+		}
 		if logs.crashHead != "" {
 			body = logs.crashHead + "\n--- recent output ---\n" + body
 		}

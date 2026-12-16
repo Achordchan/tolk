@@ -169,6 +169,15 @@ type fetchResult struct {
 // the package is still verified whole afterwards, so a part from another
 // route can only cost a download, never pass as the package.
 func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, resume bool, progress func(done, total int64)) (fetchResult, error) {
+	return c.fetchPart(ctx, url, dest, want, resume, false, progress)
+}
+
+// fetchPart is fetchTo; whole asks for the package from the start, without a
+// Range, leaving the part as it is until the new download gets further. It
+// is the fallback when a route will not continue the part or cannot say where
+// the package ends: one route turning a range down does not make the part
+// another route left worthless.
+func (c *Checker) fetchPart(ctx context.Context, url, dest string, want int64, resume, whole bool, progress func(done, total int64)) (fetchResult, error) {
 	tmp := dest + partSuffix
 	var have int64
 	if resume {
@@ -184,6 +193,9 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 		}
 	}
 	before := have
+	if whole {
+		have = 0
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fetchResult{}, err
@@ -207,12 +219,9 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 	case have > 0 && resp.StatusCode == http.StatusPartialContent:
 		start, end, total, ok := contentRange(resp.Header.Get("Content-Range"))
 		if !ok || start != have || (want > 0 && total >= 0 && total != want) {
-			// Not the rest of this package: start it over.
+			// Not the rest of this package: fetch it whole.
 			resp.Body.Close()
-			if err := dropPart(tmp); err != nil {
-				return fetchResult{}, err
-			}
-			return c.startOver(ctx, url, dest, want, before, progress)
+			return c.fetchPart(ctx, url, dest, want, resume, true, progress)
 		}
 		res.resumed, rangeEnd = true, end
 		if size <= 0 {
@@ -220,10 +229,7 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 		}
 	case have > 0 && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
 		resp.Body.Close()
-		if err := dropPart(tmp); err != nil {
-			return fetchResult{}, err
-		}
-		return c.startOver(ctx, url, dest, want, before, progress)
+		return c.fetchPart(ctx, url, dest, want, resume, true, progress)
 	case resp.StatusCode == http.StatusOK:
 		have = 0 // sent whole: the server does not continue downloads
 	default:
@@ -322,6 +328,10 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 			// the part and ask for the next range.
 			res.progressed = done > before
 			return res, errMoreToFetch
+		case size <= 0:
+			// The range was sent in full, but nothing says where the
+			// package ends: fetch it whole rather than guess.
+			return c.fetchPart(ctx, url, dest, want, resume, true, progress)
 		}
 	}
 	// size is the package's length as the metadata or the range answer gave
@@ -339,19 +349,6 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 	}
 	res.path = dest
 	return res, nil
-}
-
-// startOver fetches the package from the start after the part, before bytes
-// long, could not be continued and was dropped. Only a new part longer than
-// the one dropped counts as getting further: a route that cannot continue and
-// drops at the same place every time is not tried again and again.
-func (c *Checker) startOver(ctx context.Context, url, dest string, want, before int64, progress func(done, total int64)) (fetchResult, error) {
-	r, err := c.fetchTo(ctx, url, dest, want, true, progress)
-	if r.progressed {
-		st, serr := os.Stat(dest + partSuffix)
-		r.progressed = serr == nil && st.Size() > before
-	}
-	return r, err
 }
 
 // contentRange reads "bytes start-end/total"; total is -1 when given as "*".

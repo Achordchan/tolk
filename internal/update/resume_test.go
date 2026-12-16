@@ -367,8 +367,8 @@ func TestDownloadFollowsShortRanges(t *testing.T) {
 	}
 }
 
-// A part that must go but cannot be removed ends the try instead of asking
-// for the same range again and again.
+// A part that must go (not shorter than the package) but cannot be removed
+// ends the try before asking for anything, instead of being asked for again.
 func TestDownloadStopsWhenPartCannotBeRemoved(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("a read-only folder does not stop removing files on Windows")
@@ -377,11 +377,11 @@ func TestDownloadStopsWhenPartCannotBeRemoved(t *testing.T) {
 	var log rangeLog
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		log.add(r)
-		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		w.Write(data)
 	}))
 	defer srv.Close()
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "p.zip.part"), data[:1200], 0o600)
+	os.WriteFile(filepath.Join(dir, "p.zip.part"), pkgBytes(5000), 0o600)
 	probe := filepath.Join(dir, "probe")
 	os.WriteFile(probe, nil, 0o600)
 	if err := os.Chmod(dir, 0o500); err != nil {
@@ -395,8 +395,34 @@ func TestDownloadStopsWhenPartCannotBeRemoved(t *testing.T) {
 	if _, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil); err == nil || !strings.Contains(err.Error(), "删不掉") {
 		t.Fatalf("err %v", err)
 	}
-	if got := log.get(); len(got) != 1 {
+	if got := log.get(); len(got) != 0 {
 		t.Fatalf("requests %q", got)
+	}
+}
+
+// A route that turns every request down with 416 is asked once with the
+// range and once whole, then left: the fallback does not loop.
+func TestDownloadRefusingRouteAskedTwice(t *testing.T) {
+	data := pkgBytes(4000)
+	var log rangeLog
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(r)
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	part := filepath.Join(dir, "p.zip.part")
+	os.WriteFile(part, data[:1200], 0o600)
+	info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+	if _, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil); err == nil || !strings.Contains(err.Error(), "416") {
+		t.Fatalf("err %v", err)
+	}
+	want := []string{"bytes=1200-", ""}
+	if got := log.get(); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("requests %q", got)
+	}
+	if b, _ := os.ReadFile(part); !bytes.Equal(b, data[:1200]) {
+		t.Fatalf("part is %d bytes", len(b))
 	}
 }
 
@@ -579,7 +605,8 @@ func TestDownloadNoRepeatsWhenRouteCannotContinue(t *testing.T) {
 			}))
 			defer srv.Close()
 			dir := t.TempDir()
-			os.WriteFile(filepath.Join(dir, "p.zip.part"), data[:1200], 0o600)
+			part := filepath.Join(dir, "p.zip.part")
+			os.WriteFile(part, data[:1200], 0o600)
 			info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
 			if _, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil); err == nil {
 				t.Fatal("a route that always drops must fail")
@@ -587,6 +614,10 @@ func TestDownloadNoRepeatsWhenRouteCannotContinue(t *testing.T) {
 			want := []string{"bytes=1200-", ""}
 			if got := log.get(); strings.Join(got, "|") != strings.Join(want, "|") {
 				t.Fatalf("requests %q", got)
+			}
+			// The whole download got only 300 bytes: the longer part stays.
+			if b, _ := os.ReadFile(part); !bytes.Equal(b, data[:1200]) {
+				t.Fatalf("part is %d bytes", len(b))
 			}
 		})
 	}
@@ -619,5 +650,48 @@ func TestDownloadRangeOverrunDropsPart(t *testing.T) {
 	}
 	if _, err := os.Stat(part); !os.IsNotExist(err) {
 		t.Fatal("part past the named range kept")
+	}
+}
+
+// A range whose answer gives no total ("*") and no size in the metadata says
+// nothing about where the package ends: it is fetched whole, not taken as done.
+func TestDownloadRangeOfUnknownTotal(t *testing.T) {
+	data := pkgBytes(4000)
+	var log rangeLog
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(r)
+		if r.Header.Get("Range") == "" {
+			w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+			w.Write(data)
+			return
+		}
+		w.Header().Set("Content-Range", "bytes 1200-2199/*")
+		w.Header().Set("Content-Length", "1000")
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(data[1200:2200])
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "p.zip.part"), data[:1200], 0o600)
+	info := &Info{name: "p.zip", url: srv.URL + "/p.zip"}
+	// The short file is never handed over as the package.
+	checks := 0
+	verify := func(i *Info, path string) error {
+		checks++
+		return sameAs(data)(i, path)
+	}
+	path, err := resumeChecker(verify).Download(context.Background(), info, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checks != 1 {
+		t.Fatalf("verified %d times", checks)
+	}
+	if b, _ := os.ReadFile(path); !bytes.Equal(b, data) {
+		t.Fatal("package differs")
+	}
+	want := []string{"bytes=1200-", ""}
+	if got := log.get(); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("requests %q", got)
 	}
 }

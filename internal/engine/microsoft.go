@@ -47,6 +47,24 @@ const (
 // instead of paying a failed round trip (often a page download) every time.
 const lineOneBackoff = 10 * time.Minute
 
+// secondRouteReserve is the most time held back from the route tried first,
+// so a hung one still leaves the other room to answer.
+const secondRouteReserve = 10 * time.Second
+
+// firstRouteContext bounds the route tried first: with a deadline on ctx, a
+// third of what is left (at most secondRouteReserve) stays for the other one.
+func firstRouteContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	reserve := time.Until(dl) / 3
+	if reserve > secondRouteReserve {
+		reserve = secondRouteReserve
+	}
+	return context.WithDeadline(ctx, dl.Add(-reserve))
+}
+
 // Microsoft uses free Microsoft endpoints; there is no key mode. 线路1 is the
 // Bing translator web page and its ttranslatev3 endpoint, which need a token
 // read from the page. The backup is the endpoint Edge's built-in translator
@@ -116,19 +134,28 @@ func (m *Microsoft) Translate(ctx context.Context, text, source, target string) 
 	m.mu.Lock()
 	backupFirst := time.Now().Before(m.lineOneOffUntil)
 	m.mu.Unlock()
+	// Only ctx ending stops the switch, and then its error is returned as is,
+	// so a cancelled translation reads as context.Canceled, not as a failure.
 	var backupErr error
 	if backupFirst {
-		res, err := m.translateChunks(ctx, text, sl, tl, m.backupChunk)
+		first, cancel := firstRouteContext(ctx)
+		res, err := m.translateChunks(first, text, sl, tl, m.backupChunk)
+		cancel()
 		if err == nil {
 			res.Route = routeBackup
 			return res, nil
 		}
 		if ctx.Err() != nil {
-			return Result{}, err
+			return Result{}, ctx.Err()
 		}
 		backupErr = err
 	}
-	res, err := m.translateChunks(ctx, text, sl, tl, m.webChunk)
+	lineCtx, cancel := ctx, context.CancelFunc(func() {})
+	if !backupFirst { // 线路1 goes first: leave the backup its share
+		lineCtx, cancel = firstRouteContext(ctx)
+	}
+	res, err := m.translateChunks(lineCtx, text, sl, tl, m.webChunk)
+	cancel()
 	if err == nil {
 		m.mu.Lock()
 		m.lineOneOffUntil = time.Time{}
@@ -137,7 +164,7 @@ func (m *Microsoft) Translate(ctx context.Context, text, source, target string) 
 		return res, nil
 	}
 	if ctx.Err() != nil {
-		return Result{}, err
+		return Result{}, ctx.Err()
 	}
 	m.mu.Lock()
 	m.lineOneOffUntil = time.Now().Add(lineOneBackoff)
@@ -147,6 +174,9 @@ func (m *Microsoft) Translate(ctx context.Context, text, source, target string) 
 		if backupErr == nil {
 			res.Route = routeBackup
 			return res, nil
+		}
+		if ctx.Err() != nil {
+			return Result{}, ctx.Err()
 		}
 	}
 	return Result{}, fmt.Errorf("微软翻译两条线路都不可用。线路1：%w；备用：%v", err, backupErr)

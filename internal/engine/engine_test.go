@@ -3,7 +3,9 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -417,5 +419,66 @@ func TestBuiltinQueuedRequestRespectsFreshCooldown(t *testing.T) {
 	wg.Wait()
 	if calls != 1 || errs[0] == nil || errs[1] == nil {
 		t.Fatalf("queued request must not hit DeepLX during the cooldown: calls=%d errs=%v", calls, errs)
+	}
+}
+
+// A translation cancelled while the backup works returns context.Canceled,
+// whether the backup went first or came after 线路1 failed.
+func TestMicrosoftCancelDuringBackupIsCanceled(t *testing.T) {
+	for _, backupFirst := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(context.Background())
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/translator":
+				w.Write([]byte(`IG:"I" data-iid="D" params_AbusePreventionHelper = [5,"T",3600000];`))
+			case "/ttranslatev3":
+				w.WriteHeader(http.StatusForbidden)
+			case "/translatetext":
+				io.Copy(io.Discard, r.Body) // lets the server notice the client hang up
+				cancel()                    // a newer translation replaced this one
+				<-r.Context().Done()
+			}
+		}))
+		m := NewMicrosoft()
+		m.EntryURL = srv.URL + "/translator"
+		m.BackupURL = srv.URL + "/translatetext"
+		if backupFirst {
+			m.lineOneOffUntil = time.Now().Add(time.Minute)
+		}
+		_, err := m.Translate(ctx, "hello", Auto, "简体中文")
+		if !errors.Is(err, context.Canceled) || strings.Contains(fmt.Sprint(err), "两条线路") {
+			t.Errorf("backupFirst=%v: err = %v", backupFirst, err)
+		}
+		srv.Close()
+		cancel()
+	}
+}
+
+// A hung 线路1 does not use up the whole time: the backup still answers
+// before the deadline, and the backup goes first afterwards.
+func TestMicrosoftHungLineOneLeavesBackupTime(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/translator":
+			<-r.Context().Done() // the page never comes
+		case "/translatetext":
+			w.Write([]byte(`[{"translations":[{"text":"备用的","to":"zh-Hans"}]}]`))
+		}
+	}))
+	defer srv.Close()
+	m := NewMicrosoft()
+	m.EntryURL = srv.URL + "/translator"
+	m.BackupURL = srv.URL + "/translatetext"
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	res, err := m.Translate(ctx, "hello", Auto, "简体中文")
+	if err != nil || res.Route != "备用" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	m.mu.Lock()
+	off := m.lineOneOffUntil
+	m.mu.Unlock()
+	if !time.Now().Before(off) {
+		t.Fatal("线路1 should be backed off after timing out")
 	}
 }

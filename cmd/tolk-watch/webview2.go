@@ -106,3 +106,18 @@ func encodedVerifyScript() string {
 	}
 	return base64.StdEncoding.EncodeToString(b)
 }
+
+// verifyEnv is the environment for verifyScript: the inherited one without a
+// TOLK_VERIFY_FILE of its own (the file checked must be the one about to run)
+// or a PSModulePath (Windows PowerShell builds its own; PowerShell 7's breaks
+// it), and path last.
+func verifyEnv(environ []string, path string) []string {
+	env := make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		k := strings.ToUpper(strings.SplitN(kv, "=", 2)[0])
+		if k != "TOLK_VERIFY_FILE" && k != "PSMODULEPATH" {
+			env = append(env, kv)
+		}
+	}
+	return append(env, "TOLK_VERIFY_FILE="+path)
+}

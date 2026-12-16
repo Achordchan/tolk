@@ -131,6 +131,8 @@ begin
     Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
       '-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {#VerifyScript}',
       '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  // 装完会启动 Tolk，别让它带着这个变量。
+  SetEnvironmentVariable('TOLK_VERIFY_FILE', '');
 end;
 
 // 下载微软的小安装器并静默运行；安装器不是用管理员身份运行的，WebView2 装给当前用户。

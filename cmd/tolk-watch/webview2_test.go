@@ -110,3 +110,12 @@ func TestInstallerVerifiesTheSameWay(t *testing.T) {
 		t.Fatal("setup.iss VerifyScript differs from verifyScript")
 	}
 }
+
+// The file checked is always the one passed, whatever the parent had set.
+func TestVerifyEnv(t *testing.T) {
+	env := verifyEnv([]string{"PATH=x", "TOLK_VERIFY_FILE=C:\\Windows\\notepad.exe", "tolk_verify_file=y", "PSModulePath=z", "OTHER=1"}, `C:\tmp\setup.exe`)
+	want := []string{"PATH=x", "OTHER=1", `TOLK_VERIFY_FILE=C:\tmp\setup.exe`}
+	if strings.Join(env, "|") != strings.Join(want, "|") {
+		t.Fatalf("%q", env)
+	}
+}

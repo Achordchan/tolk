@@ -76,6 +76,21 @@ jobs:
           $exe = (Resolve-Path build\windows-amd64\Tolk.exe).Path
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$v" "/DSourceExe=$exe" installer\setup.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # 静默装一遍，/webview2=force 让安装器当作没有 WebView2：真的从微软下载小安装器并运行（#74）。
+      # 构建机本来就有 WebView2，所以运行完系统里一定有，安装器不该报任何错。
+      - name: Installer fetches and runs the WebView2 setup (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem dist\Tolk-setup-windows_*.exe | Select-Object -First 1).FullName
+          $log = Join-Path $env:RUNNER_TEMP 'tolk-setup.log'
+          $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/webview2=force', "/LOG=`"$log`"" -Wait -PassThru
+          $lines = Get-Content -Encoding utf8 $log | Select-String -SimpleMatch 'WebView2: '
+          $lines | ForEach-Object { $_.Line }
+          if ($p.ExitCode -ne 0) { throw "setup exit code $($p.ExitCode)" }
+          if (-not ($lines | Where-Object { $_.Line -match 'WebView2: downloaded' })) { throw 'bootstrapper not downloaded' }
+          if (-not ($lines | Where-Object { $_.Line -match 'WebView2: setup exit code' })) { throw 'bootstrapper not run' }
+          if ($lines | Where-Object { $_.Line -notmatch 'WebView2: (downloaded|setup exit code)' }) { throw 'installer reported a WebView2 error' }
       - uses: actions/upload-artifact@v4
         continue-on-error: true # the account's Actions artifact quota may be spent
         with:

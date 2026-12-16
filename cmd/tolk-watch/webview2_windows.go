@@ -1,0 +1,91 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"time"
+
+	"golang.org/x/sys/windows/registry"
+)
+
+// webView2Installed is Microsoft's documented check: a version other than
+// 0.0.0.0 under either key. A machine-wide install is in the 32-bit view.
+func webView2Installed() bool {
+	const key = `SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}`
+	for _, at := range []struct {
+		root   registry.Key
+		access uint32
+	}{
+		{registry.LOCAL_MACHINE, registry.QUERY_VALUE | registry.WOW64_32KEY},
+		{registry.CURRENT_USER, registry.QUERY_VALUE},
+	} {
+		k, err := registry.OpenKey(at.root, key, at.access)
+		if err != nil {
+			continue
+		}
+		v, _, err := k.GetStringValue("pv")
+		k.Close()
+		if err == nil && v != "" && v != "0.0.0.0" {
+			return true
+		}
+	}
+	return false
+}
+
+// offerWebView2 asks to install WebView2 and does it. It reports whether the
+// runtime is there now, so Tolk can be started again. tried means this launch
+// already follows an install: then only the manual way is left.
+func offerWebView2(tried bool) bool {
+	if tried {
+		messageBox("Tolk 还是打不开：系统里仍然找不到 Microsoft Edge WebView2 运行时。\n\n"+
+			"点「确定」会打开微软的下载地址，请手动下载安装，然后再打开 Tolk。", mbIconError)
+		openLink(webView2URL)
+		return false
+	}
+	if messageBox("Tolk 的窗口要用到 Microsoft Edge WebView2 运行时，这台电脑上还没有装，所以打不开。\n\n"+
+		"现在自动从微软下载安装吗？需要联网，可能要几分钟。", mbIconWarning|mbYesNo) != idYes {
+		return false
+	}
+	err := installWebView2()
+	if err == nil && !webView2Installed() {
+		err = errors.New("安装程序结束了，但系统里还是没有 WebView2")
+	}
+	if err == nil {
+		return true
+	}
+	messageBox(fmt.Sprintf("WebView2 没有装成：%v\n\n点「确定」会打开微软的下载地址，请手动下载安装，然后再打开 Tolk。", err), mbIconError)
+	openLink(webView2URL)
+	return false
+}
+
+// installWebView2 downloads Microsoft's bootstrapper and runs it. Run without
+// switches it shows its own progress window, as when the user opens it; this
+// launcher is not elevated, so it installs for the current user.
+func installWebView2() error {
+	dir, err := os.MkdirTemp("", "tolk-webview2-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	setup := filepath.Join(dir, "MicrosoftEdgeWebview2Setup.exe")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	client := &http.Client{CheckRedirect: microsoftOnly}
+	if err := fetchBootstrapper(ctx, client, webView2URL, setup); err != nil {
+		return fmt.Errorf("下载安装程序失败：%w", err)
+	}
+	if err := exec.Command(setup).Run(); err != nil {
+		return fmt.Errorf("安装程序出错：%w", err)
+	}
+	return nil
+}
+
+// openLink opens u in the default browser.
+func openLink(u string) {
+	_ = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", u).Start()
+}

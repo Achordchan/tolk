@@ -20,12 +20,24 @@ func allowForeground(c *exec.Cmd) {
 
 // coreMissing shows the problem in a message box: the windowsgui launcher has
 // no console, so without it the user sees nothing happen.
-func coreMissing(child string) {
-	text, err := syscall.UTF16PtrFromString(coreMissingMessage(child))
+func coreMissing(child string) { messageBox(coreMissingMessage(child), mbIconError) }
+
+const (
+	mbYesNo       = 0x4
+	mbIconError   = 0x10
+	mbIconWarning = 0x30
+	idYes         = 6
+)
+
+// messageBox shows text with the launcher's only UI and returns the button
+// pressed.
+func messageBox(text string, flags uintptr) int {
+	t, err := syscall.UTF16PtrFromString(text)
 	if err != nil {
-		return
+		return 0
 	}
 	title, _ := syscall.UTF16PtrFromString("Tolk")
-	const mbIconError, mbSetForeground = 0x10, 0x10000
-	_, _, _ = syscall.NewLazyDLL("user32.dll").NewProc("MessageBoxW").Call(0, uintptr(unsafe.Pointer(text)), uintptr(unsafe.Pointer(title)), mbIconError|mbSetForeground)
+	const mbSetForeground = 0x10000
+	r, _, _ := syscall.NewLazyDLL("user32.dll").NewProc("MessageBoxW").Call(0, uintptr(unsafe.Pointer(t)), uintptr(unsafe.Pointer(title)), flags|mbSetForeground)
+	return int(r)
 }

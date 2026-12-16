@@ -16,6 +16,10 @@
 #define OldExeName "大佐翻译官.exe"
 #define OldLnkName "大佐翻译官.lnk"
 #define ApprovedKey "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder"
+; Tolk 的窗口靠 Microsoft Edge WebView2 运行时（#74）。这是微软给应用安装器用的
+; 固定链接，下到的是两三 MB 的小安装器，它再从微软下载运行时装上。
+#define WebView2Url "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+#define WebView2Key "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 [Setup]
 AppId={{5E76B529-0B3B-4E93-AE4D-DCF0EA7174CE}
@@ -69,6 +73,7 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}
 var
   OldDir: String;
   OldUninstaller: String;
+  DownloadPage: TDownloadWizardPage;
 
 // 旧版装在哪里：同一个 AppId 的卸载项里记着。
 function InitializeSetup(): Boolean;
@@ -81,6 +86,97 @@ begin
     OldUninstaller := '';
   OldUninstaller := RemoveQuotes(OldUninstaller);
   Result := True;
+end;
+
+// WebView2 装没装：微软文档给的检测办法，两处任一有版本号（不是 0.0.0.0）就算装了。
+// 64 位系统上全机安装记在 32 位视图（WOW6432Node）里，所以读 HKLM32。
+function HasWebView2(Root: Integer): Boolean;
+var
+  Version: String;
+begin
+  Result := RegQueryStringValue(Root, '{#WebView2Key}', 'pv', Version) and
+    (Version <> '') and (Version <> '0.0.0.0');
+end;
+
+// 带 /webview2=force 时当作没装，CI 用它真的走一遍下载和安装。
+function WebView2Installed(): Boolean;
+begin
+  if CompareText(ExpandConstant('{param:webview2|}'), 'force') = 0 then
+    Result := False
+  else
+    Result := HasWebView2(HKLM32) or HasWebView2(HKCU);
+end;
+
+procedure InitializeWizard;
+begin
+  DownloadPage := CreateDownloadPage('正在安装 WebView2',
+    'Tolk 的窗口要用到 Microsoft Edge WebView2 运行时，这台电脑上还没有装。', nil);
+  DownloadPage.ShowBaseNameInsteadOfUrl := True;
+end;
+
+// 下载微软的小安装器并静默运行；安装器不是用管理员身份运行的，WebView2 装给当前用户。
+// 装好返回空串，否则返回原因。
+function InstallWebView2(): String;
+var
+  Setup: String;
+  Code: Integer;
+begin
+  Result := '';
+  Setup := ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe');
+  if not WizardSilent then
+    DownloadPage.Show;
+  try
+    try
+      if WizardSilent then
+        DownloadTemporaryFile('{#WebView2Url}', 'MicrosoftEdgeWebview2Setup.exe', '', nil)
+      else begin
+        DownloadPage.Clear;
+        DownloadPage.Add('{#WebView2Url}', 'MicrosoftEdgeWebview2Setup.exe', '');
+        DownloadPage.Download;
+      end;
+      Log('WebView2: downloaded');
+    except
+      Result := '下载失败：' + GetExceptionMessage;
+      Exit;
+    end;
+    if not WizardSilent then
+    begin
+      DownloadPage.SetText('正在安装 WebView2', '要联网从微软下载，可能要几分钟，请稍候……');
+      DownloadPage.ProgressBar.Style := npbstMarquee;
+    end;
+    if not Exec(Setup, '/silent /install', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    begin
+      Result := '安装程序没能运行：' + SysErrorMessage(Code);
+      Exit;
+    end;
+    Log('WebView2: setup exit code ' + IntToStr(Code));
+    if not (HasWebView2(HKLM32) or HasWebView2(HKCU)) then
+      Result := Format('安装程序结束了（退出码 %d），但系统里还是没有 WebView2', [Code]);
+  finally
+    if not WizardSilent then
+    begin
+      DownloadPage.ProgressBar.Style := npbstNormal;
+      DownloadPage.Hide;
+    end;
+  end;
+end;
+
+// 开始安装前先补上 WebView2；没装成也照常装 Tolk，只是告诉用户还得手动装。
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Error: String;
+begin
+  Result := True;
+  if (CurPageID <> wpReady) or WebView2Installed() then
+    Exit;
+  Error := InstallWebView2();
+  if Error <> '' then
+  begin
+    Log('WebView2: ' + Error);
+    SuppressibleMsgBox('WebView2 没有装成：' + Error + '。' + #13#10#13#10 +
+      'Tolk 会照常装好，但要先装上 WebView2 才能打开。请打开下面的地址手动下载安装：' + #13#10 +
+      '{#WebView2Url}', mbError, MB_OK, IDOK);
+  end;
 end;
 
 // 2.2.3 及以后装过的就装回原处；2.2.2 及以前的「大佐翻译官」目录换成 Tolk 目录。

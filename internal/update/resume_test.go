@@ -547,3 +547,77 @@ func TestDownloadShortRangeWithoutKnownSize(t *testing.T) {
 		t.Fatalf("requests %q", got)
 	}
 }
+
+// A route that refuses to continue (416, or a range of something else) and
+// drops the whole package at the same place every time gets no further than
+// the part it made drop, so it is not tried again and again.
+func TestDownloadNoRepeatsWhenRouteCannotContinue(t *testing.T) {
+	data := pkgBytes(4000)
+	for _, tc := range []struct {
+		name   string
+		answer func(w http.ResponseWriter)
+	}{
+		{"416", func(w http.ResponseWriter) { w.WriteHeader(http.StatusRequestedRangeNotSatisfiable) }},
+		{"wrong start", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(data)-1, len(data)))
+			w.WriteHeader(http.StatusPartialContent)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var log rangeLog
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				log.add(r)
+				if r.Header.Get("Range") != "" {
+					tc.answer(w)
+					return
+				}
+				w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+				w.Write(data[:300])
+				w.(http.Flusher).Flush()
+				time.Sleep(20 * time.Millisecond)
+				panic(http.ErrAbortHandler)
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			os.WriteFile(filepath.Join(dir, "p.zip.part"), data[:1200], 0o600)
+			info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+			if _, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil); err == nil {
+				t.Fatal("a route that always drops must fail")
+			}
+			want := []string{"bytes=1200-", ""}
+			if got := log.get(); strings.Join(got, "|") != strings.Join(want, "|") {
+				t.Fatalf("requests %q", got)
+			}
+		})
+	}
+}
+
+// A range answer that sends more than the range it named, then breaks, is
+// not continued from past that range: the part goes.
+func TestDownloadRangeOverrunDropsPart(t *testing.T) {
+	data := pkgBytes(4000)
+	var log rangeLog
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(r)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 1200-2199/%d", len(data)))
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(data[1200:2700]) // 1500 bytes for a 1000-byte range
+		w.(http.Flusher).Flush()
+		time.Sleep(20 * time.Millisecond)
+		panic(http.ErrAbortHandler)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	part := filepath.Join(dir, "p.zip.part")
+	os.WriteFile(part, data[:1200], 0o600)
+	info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+	if _, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil); err == nil || !strings.Contains(err.Error(), errSizeMismatch.Error()) {
+		t.Fatalf("err %v", err)
+	}
+	if got := log.get(); len(got) != 1 {
+		t.Fatalf("requests %q", got)
+	}
+	if _, err := os.Stat(part); !os.IsNotExist(err) {
+		t.Fatal("part past the named range kept")
+	}
+}

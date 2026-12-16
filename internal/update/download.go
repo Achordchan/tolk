@@ -212,7 +212,7 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 			if err := dropPart(tmp); err != nil {
 				return fetchResult{}, err
 			}
-			return c.fetchTo(ctx, url, dest, want, resume, progress)
+			return c.startOver(ctx, url, dest, want, before, progress)
 		}
 		res.resumed, rangeEnd = true, end
 		if size <= 0 {
@@ -223,7 +223,7 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 		if err := dropPart(tmp); err != nil {
 			return fetchResult{}, err
 		}
-		return c.fetchTo(ctx, url, dest, want, resume, progress)
+		return c.startOver(ctx, url, dest, want, before, progress)
 	case resp.StatusCode == http.StatusOK:
 		have = 0 // sent whole: the server does not continue downloads
 	default:
@@ -261,7 +261,9 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
 			done += int64(n)
-			if done > maxPackageBytes || (want > 0 && done > want) {
+			// Past the package's size, or past the range the answer said
+			// it sends: not bytes of this package at this place.
+			if done > maxPackageBytes || (want > 0 && done > want) || (rangeEnd >= 0 && done > rangeEnd+1) {
 				f.Close()
 				os.Remove(out)
 				if done > maxPackageBytes {
@@ -337,6 +339,19 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 	}
 	res.path = dest
 	return res, nil
+}
+
+// startOver fetches the package from the start after the part, before bytes
+// long, could not be continued and was dropped. Only a new part longer than
+// the one dropped counts as getting further: a route that cannot continue and
+// drops at the same place every time is not tried again and again.
+func (c *Checker) startOver(ctx context.Context, url, dest string, want, before int64, progress func(done, total int64)) (fetchResult, error) {
+	r, err := c.fetchTo(ctx, url, dest, want, true, progress)
+	if r.progressed {
+		st, serr := os.Stat(dest + partSuffix)
+		r.progressed = serr == nil && st.Size() > before
+	}
+	return r, err
 }
 
 // contentRange reads "bytes start-end/total"; total is -1 when given as "*".

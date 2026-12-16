@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -90,40 +91,64 @@ const partSuffix = ".part"
 // maxResumes bounds how often one route is continued at once after breaking.
 const maxResumes = 5
 
-// routeDownload fetches over one route. A route that breaks after delivering
-// something is continued at once, up to maxResumes times; one that breaks
-// before is left for the next route. continued says whether the result
+// errMoreToFetch is a range answer that ended where it said it would, short
+// of the package's end: some proxies send a large file in pieces.
+var errMoreToFetch = errors.New("这段已下完，还要接着要下一段")
+
+// routeDownload fetches over one route. A route that breaks after the part
+// grew is continued at once, up to maxResumes times; one that breaks without
+// adding anything is left for the next route. A range answer that ends short
+// by design is followed by the next range without counting as a break, as
+// long as each one adds to the part. continued says whether the result
 // started from bytes that were there before this route began.
 func (c *Checker) routeDownload(ctx context.Context, u, name, dest string, want int64, progress func(done, total int64)) (path string, continued bool, err error) {
-	for tries := 0; ; tries++ {
+	breaks := 0
+	for first := true; ; first = false {
 		r, err := c.fetchTo(ctx, u, dest, want, true, progress)
-		if tries == 0 {
+		if first {
 			continued = r.resumed
 		}
-		if err != nil && r.progressed && tries < maxResumes && ctx.Err() == nil {
-			c.logf("%s 下载中断（%v），已下载的部分接着下", name, err)
-			continue
+		if err == nil || !r.progressed || ctx.Err() != nil {
+			return r.path, continued, err
 		}
-		return r.path, continued, err
+		if !errors.Is(err, errMoreToFetch) {
+			if breaks >= maxResumes {
+				return r.path, continued, err
+			}
+			breaks++
+			c.logf("%s 下载中断（%v），已下载的部分接着下", name, err)
+		}
 	}
 }
 
 // dropOtherParts removes unfinished downloads in dir other than keep: those
-// of a version that is no longer the one being fetched.
+// of a version that is no longer the one being fetched. The folder is listed,
+// not matched as a pattern, so brackets in its path mean nothing.
 func dropOtherParts(dir, keep string) {
-	parts, _ := filepath.Glob(filepath.Join(dir, "*"+partSuffix))
-	for _, p := range parts {
-		if p != keep {
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		p := filepath.Join(dir, e.Name())
+		if e.Type().IsRegular() && strings.HasSuffix(e.Name(), partSuffix) && p != keep {
 			os.Remove(p)
 		}
 	}
+}
+
+// dropPart removes a part that cannot be continued. A part that stays would
+// be asked for again with the same range, so failing to remove it is an error.
+func dropPart(tmp string) error {
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("删不掉没法续传的断点文件：%w", err)
+	}
+	return nil
 }
 
 // errSizeMismatch is a package of another size than the metadata says.
 var errSizeMismatch = errors.New("更新包大小与发布信息不一致")
 
 // fetchResult is what one fetchTo attempt did: the finished file, whether it
-// continued a part left before, and whether it added bytes to the part.
+// continued a part left before, and whether the part ended longer than it was
+// before the attempt.
 type fetchResult struct {
 	path       string
 	resumed    bool
@@ -142,10 +167,14 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 			have = st.Size()
 		}
 		if want > 0 && have >= want {
-			os.Remove(tmp) // as long as or longer than the package: not a part of it
+			// As long as or longer than the package: not a part of it.
+			if err := dropPart(tmp); err != nil {
+				return fetchResult{}, err
+			}
 			have = 0
 		}
 	}
+	before := have
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fetchResult{}, err
@@ -162,19 +191,29 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 	}
 	defer resp.Body.Close()
 	res := fetchResult{}
+	// rangeEnd is the last byte a range answer said it sends; size is the
+	// package's length where known.
+	rangeEnd, size := int64(-1), want
 	switch {
 	case have > 0 && resp.StatusCode == http.StatusPartialContent:
-		start, total, ok := contentRange(resp.Header.Get("Content-Range"))
+		start, end, total, ok := contentRange(resp.Header.Get("Content-Range"))
 		if !ok || start != have || (want > 0 && total >= 0 && total != want) {
 			// Not the rest of this package: start it over.
 			resp.Body.Close()
-			os.Remove(tmp)
+			if err := dropPart(tmp); err != nil {
+				return fetchResult{}, err
+			}
 			return c.fetchTo(ctx, url, dest, want, resume, progress)
 		}
-		res.resumed = true
+		res.resumed, rangeEnd = true, end
+		if size <= 0 {
+			size = total
+		}
 	case have > 0 && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
 		resp.Body.Close()
-		os.Remove(tmp)
+		if err := dropPart(tmp); err != nil {
+			return fetchResult{}, err
+		}
 		return c.fetchTo(ctx, url, dest, want, resume, progress)
 	case resp.StatusCode == http.StatusOK:
 		have = 0 // sent whole: the server does not continue downloads
@@ -185,12 +224,12 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 	if total >= 0 {
 		total += have
 	}
-	if total > maxPackageBytes || want > maxPackageBytes {
+	if total > maxPackageBytes || want > maxPackageBytes || size > maxPackageBytes {
 		os.Remove(tmp)
 		return fetchResult{}, errors.New("更新包体积过大")
 	}
-	if want > 0 {
-		total = want
+	if size > 0 {
+		total = size
 	}
 	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
 	if have > 0 {
@@ -219,7 +258,6 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 				os.Remove(tmp)
 				return fetchResult{}, werr
 			}
-			res.progressed = true
 			if progress != nil {
 				progress(done, total)
 			}
@@ -232,12 +270,22 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 			if !resume {
 				os.Remove(tmp)
 			}
+			// Only a part that grew is worth continuing at once: a route
+			// that sends it whole and drops at the same place again has
+			// not got any further.
+			res.progressed = done > before
 			return res, rerr
 		}
 	}
 	if err := f.Close(); err != nil {
 		os.Remove(tmp)
 		return fetchResult{}, err
+	}
+	if rangeEnd >= 0 && done == rangeEnd+1 && size > 0 && done < size {
+		// The range was sent in full and the package goes on: keep the
+		// part and ask for the next range.
+		res.progressed = done > before
+		return res, errMoreToFetch
 	}
 	if want > 0 && done != want {
 		os.Remove(tmp)
@@ -252,29 +300,29 @@ func (c *Checker) fetchTo(ctx context.Context, url, dest string, want int64, res
 }
 
 // contentRange reads "bytes start-end/total"; total is -1 when given as "*".
-func contentRange(v string) (start, total int64, ok bool) {
+func contentRange(v string) (start, end, total int64, ok bool) {
 	spec, found := strings.CutPrefix(v, "bytes ")
 	if !found {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	span, size, found := strings.Cut(spec, "/")
 	from, to, found2 := strings.Cut(span, "-")
 	if !found || !found2 {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	start, err1 := strconv.ParseInt(from, 10, 64)
 	end, err2 := strconv.ParseInt(to, 10, 64)
 	if err1 != nil || err2 != nil || start < 0 || start > end {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	if size == "*" {
-		return start, -1, true
+		return start, end, -1, true
 	}
 	total, err := strconv.ParseInt(size, 10, 64)
 	if err != nil || end >= total {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
-	return start, total, true
+	return start, end, total, true
 }
 
 // Verify checks the downloaded package against the embedded public keys.

@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -289,16 +291,127 @@ func TestDownloadDropsPartNotShorterThanPackage(t *testing.T) {
 }
 
 func TestContentRange(t *testing.T) {
-	for v, want := range map[string][3]int64{
-		"bytes 100-199/200": {100, 200, 1},
-		"bytes 100-199/*":   {100, -1, 1},
-		"bytes 100-99/200":  {0, 0, 0},
-		"bytes 100-200/200": {0, 0, 0},
-		"":                  {0, 0, 0},
+	for v, want := range map[string][4]int64{
+		"bytes 100-199/200": {100, 199, 200, 1},
+		"bytes 100-149/200": {100, 149, 200, 1},
+		"bytes 100-199/*":   {100, 199, -1, 1},
+		"bytes 100-99/200":  {0, 0, 0, 0},
+		"bytes 100-200/200": {0, 0, 0, 0},
+		"":                  {0, 0, 0, 0},
 	} {
-		s, total, ok := contentRange(v)
-		if s != want[0] || total != want[1] || ok != (want[2] == 1) {
-			t.Errorf("%q: %d %d %v", v, s, total, ok)
+		s, e, total, ok := contentRange(v)
+		if s != want[0] || e != want[1] || total != want[2] || ok != (want[3] == 1) {
+			t.Errorf("%q: %d %d %d %v", v, s, e, total, ok)
 		}
+	}
+}
+
+// A route that ignores Range and drops at the same place every time gets
+// no further, so it is not fetched whole again and again.
+func TestDownloadNoRepeatsWhenRouteNeverGetsFurther(t *testing.T) {
+	data := pkgBytes(4000)
+	var log rangeLog
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(r)
+		w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+		w.Write(data[:300]) // whole every time, Range or not
+		w.(http.Flusher).Flush()
+		time.Sleep(20 * time.Millisecond)
+		panic(http.ErrAbortHandler)
+	}))
+	defer srv.Close()
+	info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+	if _, err := resumeChecker(sameAs(data)).Download(context.Background(), info, t.TempDir(), nil); err == nil {
+		t.Fatal("a route that always drops must fail")
+	}
+	// The first try got 300 bytes; the second, sent whole again, got no
+	// further: no more tries.
+	if got := log.get(); len(got) != 2 {
+		t.Fatalf("requests %q", got)
+	}
+}
+
+// A proxy that sends a file in ranges of its own size is followed range by
+// range to the end, keeping every piece.
+func TestDownloadFollowsShortRanges(t *testing.T) {
+	data := pkgBytes(4000)
+	var log rangeLog
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(r)
+		var start int
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-", &start); err != nil {
+			w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+			w.Write(data[:500]) // the first answer breaks
+			w.(http.Flusher).Flush()
+			time.Sleep(20 * time.Millisecond)
+			panic(http.ErrAbortHandler)
+		}
+		end := min(start+1000, len(data)) - 1
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+		w.Header().Set("Content-Length", fmt.Sprint(end-start+1))
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(data[start : end+1])
+	}))
+	defer srv.Close()
+	info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+	path, err := resumeChecker(sameAs(data)).Download(context.Background(), info, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); !bytes.Equal(b, data) {
+		t.Fatal("package differs")
+	}
+	want := []string{"", "bytes=500-", "bytes=1500-", "bytes=2500-", "bytes=3500-"}
+	if got := log.get(); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("requests %q", got)
+	}
+}
+
+// A part that must go but cannot be removed ends the try instead of asking
+// for the same range again and again.
+func TestDownloadStopsWhenPartCannotBeRemoved(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a read-only folder does not stop removing files on Windows")
+	}
+	data := pkgBytes(4000)
+	var log rangeLog
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.add(r)
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "p.zip.part"), data[:1200], 0o600)
+	os.Chmod(dir, 0o500)
+	defer os.Chmod(dir, 0o700)
+	info := &Info{name: "p.zip", url: srv.URL + "/p.zip", wantSize: int64(len(data))}
+	if _, err := resumeChecker(sameAs(data)).Download(context.Background(), info, dir, nil); err == nil || !strings.Contains(err.Error(), "删不掉") {
+		t.Fatalf("err %v", err)
+	}
+	if got := log.get(); len(got) != 1 {
+		t.Fatalf("requests %q", got)
+	}
+}
+
+// Brackets in the cache folder's path are not a pattern.
+func TestDropOtherPartsTakesPathLiterally(t *testing.T) {
+	root := t.TempDir()
+	dir, look := filepath.Join(root, "user[1]"), filepath.Join(root, "user1")
+	os.MkdirAll(dir, 0o700)
+	os.MkdirAll(look, 0o700)
+	other := filepath.Join(look, "x.zip.part")
+	os.WriteFile(other, nil, 0o600)
+	stale, keep := filepath.Join(dir, "old.zip.part"), filepath.Join(dir, "new.zip.part")
+	os.WriteFile(stale, nil, 0o600)
+	os.WriteFile(keep, nil, 0o600)
+	dropOtherParts(dir, keep)
+	if _, err := os.Stat(other); err != nil {
+		t.Fatal("removed a part in another folder")
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatal("stale part kept")
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatal("removed the part being fetched")
 	}
 }

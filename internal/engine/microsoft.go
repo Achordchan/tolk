@@ -227,9 +227,12 @@ func (m *Microsoft) piece(ctx context.Context, order []msRoute, pref int, text, 
 	started := 0
 	start := func() {
 		i := (pref + started) % len(order)
-		reqCtx, cancel := context.WithCancel(ctx)
+		var reqCtx context.Context
+		var cancel context.CancelFunc
 		if started < len(order)-1 { // leave the other route its share of the time
 			reqCtx, cancel = firstRouteContext(ctx)
+		} else {
+			reqCtx, cancel = context.WithCancel(ctx)
 		}
 		cancels = append(cancels, cancel)
 		started++
@@ -269,7 +272,7 @@ func (m *Microsoft) piece(ctx context.Context, order []msRoute, pref int, text, 
 			if a.timeout {
 				notes = append(notes, name+"超时")
 			} else {
-				notes = append(notes, fmt.Sprintf("%s失败：%v", name, a.err))
+				notes = append(notes, fmt.Sprintf("%s失败：%s", name, LogReason(a.err)))
 			}
 			if name == routeMain {
 				m.backOffLineOne()
@@ -279,8 +282,17 @@ func (m *Microsoft) piece(ctx context.Context, order []msRoute, pref int, text, 
 			}
 		}
 	}
-	return Result{}, 0, notes, fmt.Errorf("微软翻译两条线路都不可用。线路1：%w；备用：%v", failed[routeMain], failed[routeBackup])
+	return Result{}, 0, notes, &routesError{failed[routeMain], failed[routeBackup]}
 }
+
+// routesError is 微软翻译 failing on both routes. It unwraps to 线路1's error.
+type routesError struct{ main, backup error }
+
+func (e *routesError) Error() string {
+	return fmt.Sprintf("微软翻译两条线路都不可用。线路1：%v；备用：%v", e.main, e.backup)
+}
+
+func (e *routesError) Unwrap() error { return e.main }
 
 func (m *Microsoft) backOffLineOne() {
 	m.offMu.Lock()

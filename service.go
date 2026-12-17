@@ -107,9 +107,14 @@ type translation struct {
 
 // translateQuiet translates like translateContext without writing the log, for
 // callers that log a batch of translations as one line.
-func translateQuiet(ctx context.Context, text, source, target string) (TranslateResult, translation, error) {
+func translateQuiet(ctx context.Context, text, source, target string) (_ TranslateResult, t translation, _ error) {
 	start := time.Now()
-	t := translation{runes: len([]rune(text))}
+	t.runes = len([]rune(text))
+	defer func() {
+		if !t.cached {
+			t.took = time.Since(start)
+		}
+	}()
 	p, err := legacy.DefaultPath()
 	if err != nil {
 		return TranslateResult{}, t, err
@@ -133,7 +138,6 @@ func translateQuiet(ctx context.Context, text, source, target string) (Translate
 		return r, t, nil
 	}
 	r, err := runEngineContext(ctx, eng, t.api, text, source, target)
-	t.took = time.Since(start)
 	if err == nil {
 		results.put(ck, r)
 	}
@@ -141,15 +145,16 @@ func translateQuiet(ctx context.Context, text, source, target string) (Translate
 }
 
 // logTranslation writes one line on a translation: the engine, the route that
-// answered and why, the length and how long it took, or why it failed. A
-// cached answer cost nothing and a cancelled one was replaced by a newer one,
-// so neither is logged.
+// answered and why, the length and how long it took, or why it failed, in the
+// words of engine.LogReason, never the error itself. A cached answer cost
+// nothing and a cancelled one was replaced by a newer one, so neither is
+// logged.
 func logTranslation(t translation, source, target string, r TranslateResult, err error) {
 	if t.cached || errors.Is(err, context.Canceled) {
 		return
 	}
 	if err != nil {
-		Logs.Warnf("翻译失败：%s，%s→%s，%d 字，%dms：%v", t.api, source, target, t.runes, t.took.Milliseconds(), err)
+		Logs.Warnf("翻译失败：%s，%s→%s，%d 字，%dms：%s", t.api, source, target, t.runes, t.took.Milliseconds(), engine.LogReason(err))
 		return
 	}
 	Logs.Infof("翻译：%s，%s→%s，%d 字，%dms%s", engineRoute(t.api, r.Route), source, target, t.runes, t.took.Milliseconds(), noteSuffix(r.Note))
@@ -354,9 +359,16 @@ func (Tolk) ClipboardText() string { return mygo.Clipboard.ReadText() }
 // paragraphs, and a line each would push everything else out of the log a
 // report carries. It counts the routes that answered and keeps every
 // different note; a text with nothing in it was not translated and is left
-// out.
+// out. Each text loads the settings itself, so a batch the user switched
+// engines in the middle of names every engine and counts the routes per
+// engine. A failure is told in the words of engine.LogReason.
 func logBatch(source, target string, rs []TranslateResult, ts []translation, errs []error, took time.Duration) {
-	var api string
+	var apis []string
+	for i := range rs {
+		if a := ts[i].api; a != "" && !slices.Contains(apis, a) {
+			apis = append(apis, a)
+		}
+	}
 	var segs, runes, cached, failed int
 	routes := map[string]int{}
 	var routeOrder, notes []string
@@ -367,9 +379,6 @@ func logBatch(source, target string, rs []TranslateResult, ts []translation, err
 		}
 		segs++
 		runes += ts[i].runes
-		if ts[i].api != "" {
-			api = ts[i].api
-		}
 		switch {
 		case errs[i] != nil:
 			failed++
@@ -379,7 +388,11 @@ func logBatch(source, target string, rs []TranslateResult, ts []translation, err
 		case ts[i].cached:
 			cached++
 		default:
-			if r := rs[i].Route; r != "" {
+			r := rs[i].Route
+			if len(apis) > 1 {
+				r = engineRoute(ts[i].api, r)
+			}
+			if r != "" {
 				if routes[r] == 0 {
 					routeOrder = append(routeOrder, r)
 				}
@@ -395,7 +408,7 @@ func logBatch(source, target string, rs []TranslateResult, ts []translation, err
 	if segs == 0 {
 		return
 	}
-	desc := fmt.Sprintf("%s，%s→%s，%d 段 共 %d 字，%dms", api, source, target, segs, runes, took.Milliseconds())
+	desc := fmt.Sprintf("%s，%s→%s，%d 段 共 %d 字，%dms", strings.Join(apis, "、"), source, target, segs, runes, took.Milliseconds())
 	if len(routeOrder) > 0 {
 		counts := make([]string, len(routeOrder))
 		for i, r := range routeOrder {
@@ -408,7 +421,7 @@ func logBatch(source, target string, rs []TranslateResult, ts []translation, err
 	}
 	desc += noteSuffix(joinNotes(notes...))
 	if failed > 0 {
-		Logs.Warnf("批量翻译有 %d 段失败：%s：%v", failed, desc, firstErr)
+		Logs.Warnf("批量翻译有 %d 段失败：%s：%s", failed, desc, engine.LogReason(firstErr))
 		return
 	}
 	Logs.Infof("批量翻译：%s", desc)

@@ -749,3 +749,86 @@ func TestMicrosoftConcurrentRefusalsFetchPageOnce(t *testing.T) {
 		t.Fatalf("%d pages, want the first and one more", pages)
 	}
 }
+
+// A server may echo the text sent to it in an error, and engines put what a
+// server answered into their errors; LogReason keeps all of it out of the
+// log and leaves Tolk's own words, the HTTP status and the kind of failure.
+func TestLogReasonKeepsServerTextOut(t *testing.T) {
+	const secret = "机密原文 secret-text"
+	echo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/translator":
+			w.Write([]byte(`IG:"I" data-iid="D" params_AbusePreventionHelper = [5,"T",3600000];`))
+		case "/ttranslatev3":
+			w.WriteHeader(http.StatusForbidden)
+		case "/translatetext":
+			fmt.Fprintf(w, `{"error":{"message":"bad input: %s"}}`, secret)
+		default: // an AI service answering with the request in its body
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprintf(w, `{"error":"cannot translate %s"}`, secret)
+		}
+	}))
+	defer echo.Close()
+
+	o, _ := NewOpenAICompat(echo.URL, "m", "k")
+	_, err := o.Translate(context.Background(), secret, Auto, "英语")
+	if err == nil || !strings.Contains(err.Error(), "secret-text") {
+		t.Fatalf("the test needs an error that holds the text: %v", err)
+	}
+	if got := LogReason(err); got != "AI翻译失败（HTTP 500）" {
+		t.Errorf("openai: %q", got)
+	}
+
+	m := NewMicrosoft()
+	m.EntryURL = echo.URL + "/translator"
+	m.BackupURL = echo.URL + "/translatetext"
+	_, err = m.Translate(context.Background(), secret, "英语", "简体中文")
+	if err == nil || !strings.Contains(err.Error(), "secret-text") {
+		t.Fatalf("the test needs an error that holds the text: %v", err)
+	}
+	got := LogReason(err)
+	if strings.Contains(got, "secret") || !strings.Contains(got, "线路1：微软翻译拒绝了这次请求（HTTP 403）") ||
+		!strings.Contains(got, "备用：微软翻译返回错误") {
+		t.Errorf("microsoft: %q", got)
+	}
+
+	// A request that never reached a server: the error holds the URL, and
+	// Google's URL holds the text.
+	g := NewGoogle()
+	g.PrimaryURL = "http://127.0.0.1:1/single"
+	g.FallbackURL = "http://127.0.0.1:1/t"
+	_, err = g.Translate(context.Background(), secret, Auto, "简体中文")
+	if err == nil || !strings.Contains(err.Error(), "secret-text") {
+		t.Fatalf("the test needs an error that holds the text: %v", err)
+	}
+	if got := LogReason(err); strings.Contains(got, "secret") || !strings.Contains(got, "网络错误") {
+		t.Errorf("google: %q", got)
+	}
+
+	if got := LogReason(fmt.Errorf("x: %w", context.DeadlineExceeded)); got != "超时" {
+		t.Errorf("timeout: %q", got)
+	}
+}
+
+// When 线路1 fails with a message that echoes the text and the backup
+// answers, the note for the log still holds no text.
+func TestMicrosoftNoteKeepsServerTextOut(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/translator":
+			w.Write([]byte(`IG:"I" data-iid="D" params_AbusePreventionHelper = [5,"T",3600000];`))
+		case "/ttranslatev3":
+			w.Write([]byte(`{"error":{"message":"bad input: secret-text"}}`))
+		case "/translatetext":
+			w.Write([]byte(`[{"translations":[{"text":"备用的","to":"zh-Hans"}]}]`))
+		}
+	}))
+	defer srv.Close()
+	m := NewMicrosoft()
+	m.EntryURL = srv.URL + "/translator"
+	m.BackupURL = srv.URL + "/translatetext"
+	res, err := m.Translate(context.Background(), "secret-text", "英语", "简体中文")
+	if err != nil || res.Route != "备用" || res.Note != "线路1失败：微软翻译返回错误" {
+		t.Fatalf("%+v %v", res, err)
+	}
+}

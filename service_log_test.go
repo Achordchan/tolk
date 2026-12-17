@@ -83,12 +83,13 @@ func TestTranslateLogsRouteNotText(t *testing.T) {
 	}
 
 	enginesMu.Lock()
-	engines[`microsoft|[null,null]`] = routeEngine{err: errors.New("微软翻译两条线路都不可用")}
+	// a server that echoes the text in its error
+	engines[`microsoft|[null,null]`] = routeEngine{err: errors.New("AI翻译失败: HTTP 500 cannot translate 另一段秘密")}
 	enginesMu.Unlock()
 	id = lastLogID()
-	translate("另一段", "英语", "简体中文")
-	if lines := logsSince(id); len(lines) != 1 || !strings.HasPrefix(lines[0], "warn 翻译失败：microsoft，英语→简体中文，3 字，") ||
-		!strings.HasSuffix(lines[0], "：微软翻译两条线路都不可用") {
+	translate("另一段秘密", "英语", "简体中文")
+	if lines := logsSince(id); len(lines) != 1 || !strings.HasPrefix(lines[0], "warn 翻译失败：microsoft，英语→简体中文，5 字，") ||
+		!strings.HasSuffix(lines[0], "：AI翻译失败（HTTP 500）") {
 		t.Fatalf("log %q", lines)
 	}
 	enginesMu.Lock()
@@ -115,10 +116,24 @@ func TestLogBatchIsOneLine(t *testing.T) {
 	if len(lines) != 1 || lines[0] != want {
 		t.Fatalf("log %q\nwant %q", lines, want)
 	}
-	errs[1] = errors.New("微软翻译两条线路都不可用")
+	errs[1] = errors.New("内置引擎翻译失败：echo 原文秘密")
 	id = lastLogID()
 	logBatch(engine.Auto, "简体中文", rs, ts, errs, time.Second)
-	if lines := logsSince(id); len(lines) != 1 || !strings.HasPrefix(lines[0], "warn 批量翻译有 1 段失败：") {
+	if lines := logsSince(id); len(lines) != 1 || !strings.HasPrefix(lines[0], "warn 批量翻译有 1 段失败：") ||
+		!strings.HasSuffix(lines[0], "：内置引擎翻译失败") {
 		t.Fatalf("log %q", lines)
+	}
+}
+
+// A batch the user switched engines in the middle of names both engines and
+// counts each route under its own engine.
+func TestLogBatchNamesEveryEngine(t *testing.T) {
+	rs := []TranslateResult{{Route: "备用"}, {}, {}}
+	ts := []translation{{api: "microsoft", runes: 1}, {api: "google", runes: 2}, {api: "google", runes: 3}}
+	id := lastLogID()
+	logBatch(engine.Auto, "简体中文", rs, ts, make([]error, 3), time.Second)
+	want := "info 批量翻译：microsoft、google，自动检测→简体中文，3 段 共 6 字，1000ms，microsoft·备用×1 google×2"
+	if lines := logsSince(id); len(lines) != 1 || lines[0] != want {
+		t.Fatalf("log %q\nwant %q", lines, want)
 	}
 }

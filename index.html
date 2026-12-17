@@ -200,6 +200,11 @@
             <fieldset>
               <label class="check"><input id="s-autostart" type="checkbox" /><span>开机自动启动</span></label>
               <label class="check"><input id="s-mini" type="checkbox" /><span>小窗显示译文<small class="muted">译文出现在鼠标旁边的小窗里，不打开主窗口</small></span></label>
+              <div class="sub" id="mini-sub">
+                <label class="row compact"><span>停留时间<small class="muted row-hint">鼠标停在小窗上时不会关闭，点击小窗外面随时关闭</small></span>
+                  <select id="s-mini-dwell"><option value="0">按译文长度</option><option value="8">8 秒</option><option value="15">15 秒</option><option value="30">30 秒</option><option value="-1">不自动关闭</option></select>
+                </label>
+              </div>
             </fieldset>
           </section>
 

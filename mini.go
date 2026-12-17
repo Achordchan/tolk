@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"runtime"
 	"strings"
@@ -50,8 +51,13 @@ var (
 	// miniShown is whether the bubble should be up (guarded by miniMu);
 	// syncMiniWatch makes the mouse watch follow it.
 	miniShown     bool
+	miniShownAt   time.Time
 	miniPageReady bool
 	miniState     MiniState
+	// miniTimer closes the bubble by itself, and miniDwellNote says for how
+	// long it was set, for the log (both guarded by miniMu).
+	miniTimer     miniClock
+	miniDwellNote string
 
 	miniWatchMu sync.Mutex
 	miniWatched bool
@@ -143,6 +149,8 @@ func showMiniOnMain(text string) {
 	miniText = text
 	miniAt = mygo.Screen.CursorScreenPoint()
 	miniShown = true
+	miniShownAt = time.Now()
+	miniTimer = miniClock{}
 	miniMu.Unlock()
 
 	miniWin.SetSize(miniMinWidth, miniMinHeight)
@@ -159,6 +167,7 @@ func showMiniOnMain(text string) {
 	Logs.Infof("Mini 显示：visible=%v minimized=%v panel=%v", miniWin.IsVisible(), miniWin.IsMinimized(), miniWin.IsPanel())
 	logMiniDiag(mine)
 	go syncMiniWatch() // an outside click closes the bubble
+	go watchMiniDwell(mine)
 
 	go func() {
 		res, err := translate(text, pair.Source, pair.Target)
@@ -191,6 +200,13 @@ func showMiniOnMain(text string) {
 			}
 			miniState = st
 			ready := miniPageReady
+			if d, ok := miniDwellFor(st.Text, p.MiniDwell); ok {
+				miniTimer.start(time.Now(), d)
+				miniDwellNote = miniDwellLabel(p.MiniDwell)
+				if p.MiniDwell == miniDwellAuto {
+					miniDwellNote += fmt.Sprintf(" %.1f 秒", d.Seconds())
+				}
+			}
 			miniMu.Unlock()
 			if ready {
 				if err := MiniUpdate.Emit(miniWin, st); err != nil {
@@ -225,6 +241,42 @@ func logMiniDiag(seq int) {
 	})
 }
 
+// miniDwellTick is how often the bubble looks where the pointer is.
+const miniDwellTick = 120 * time.Millisecond
+
+// watchMiniDwell closes bubble seq when its time is up, holding it open while
+// the pointer is over it; it ends when a newer copy or a close replaces seq.
+func watchMiniDwell(seq int) {
+	t := time.NewTicker(miniDwellTick)
+	defer t.Stop()
+	for range t.C {
+		done := make(chan bool, 1)
+		mygo.RunOnMain(func() {
+			miniMu.Lock()
+			current := seq == miniSeq && miniShown
+			miniMu.Unlock()
+			if !current {
+				done <- true
+				return
+			}
+			pt, b := mygo.Screen.CursorScreenPoint(), miniWin.Bounds()
+			x, y := int(pt.X), int(pt.Y)
+			inside := x >= b.X && x < b.X+b.Width && y >= b.Y && y < b.Y+b.Height
+			miniMu.Lock()
+			expired := miniTimer.tick(time.Now(), inside)
+			note := miniDwellNote
+			miniMu.Unlock()
+			if expired {
+				hideMini("停留时间到（" + note + "）")
+			}
+			done <- expired
+		})
+		if <-done {
+			return
+		}
+	}
+}
+
 // ResizeMini fits the bubble to its content; the page reports the size.
 func (Tolk) ResizeMini(width, height int) {
 	if miniWin == nil {
@@ -252,22 +304,30 @@ func (Tolk) MiniToMain() {
 	miniMu.Lock()
 	text := miniText
 	miniMu.Unlock()
-	Tolk{}.HideMini()
+	hideMini("在主窗口翻译")
 	if text != "" {
 		translateInMain(text)
 	}
 }
 
-// HideMini closes the bubble and drops the request in flight.
-func (Tolk) HideMini() {
+// CloseMini closes the bubble from its page; reason says why, for the log.
+func (Tolk) CloseMini(reason string) { hideMini(reason) }
+
+// hideMini closes the bubble and drops the request in flight. reason goes to
+// the log with how long the bubble was up, so a report shows what closed it.
+func hideMini(reason string) {
 	if miniWin == nil {
 		return
 	}
 	miniMu.Lock()
 	miniSeq++
+	was, at := miniShown, miniShownAt
 	miniShown = false
 	miniMu.Unlock()
 	miniWin.Hide()
+	if was {
+		Logs.Infof("Mini 关闭：%s（显示了 %.1f 秒）", reason, time.Since(at).Seconds())
+	}
 	go syncMiniWatch()
 }
 
@@ -280,7 +340,7 @@ func miniOutsideClick(x, y int) {
 	if x >= b.X && x < b.X+b.Width && y >= b.Y && y < b.Y+b.Height {
 		return
 	}
-	Tolk{}.HideMini()
+	hideMini(fmt.Sprintf("点击窗外（%d,%d，小窗 %d,%d %dx%d）", x, y, b.X, b.Y, b.Width, b.Height))
 }
 
 // MiniReady replays the latest state only after the page installed its listener.

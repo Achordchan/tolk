@@ -80,6 +80,9 @@ type miniClock struct {
 	armed    bool // a deadline runs
 	deadline time.Time
 	inside   bool // the pointer was over the bubble at the last tick
+	// queued is a countdown set for a result the page has not shown yet.
+	queued    bool
+	queuedFor time.Duration
 }
 
 // start runs the countdown of d from now, for a result or an error shown.
@@ -87,8 +90,21 @@ func (c *miniClock) start(now time.Time, d time.Duration) {
 	c.armed, c.deadline = true, now.Add(d)
 }
 
-// stop drops the countdown: while it translates, or set to never close.
-func (c *miniClock) stop() { c.armed = false }
+// queue sets the countdown d for a result, to run from begin: the time to
+// read starts once the page shows it, not while its web view still loads.
+func (c *miniClock) queue(d time.Duration) { c.queued, c.queuedFor = true, d }
+
+// begin runs the queued countdown from now. Once only: a second begin (the
+// page reporting ready again) leaves a running countdown alone.
+func (c *miniClock) begin(now time.Time) {
+	if c.queued {
+		c.queued = false
+		c.start(now, c.queuedFor)
+	}
+}
+
+// stop drops the countdown and any queued one.
+func (c *miniClock) stop() { c.armed, c.queued = false, false }
 
 // tick reports whether the bubble should close now, given whether the
 // pointer is over it. While it is, the bubble stays; once it leaves, at

@@ -167,7 +167,10 @@ func showMiniOnMain(text string) {
 	Logs.Infof("Mini 显示：visible=%v minimized=%v panel=%v", miniWin.IsVisible(), miniWin.IsMinimized(), miniWin.IsPanel())
 	logMiniDiag(mine)
 	go syncMiniWatch() // an outside click closes the bubble
-	go watchMiniDwell(mine)
+	// Set never to close by itself, there is nothing to count down.
+	if p.MiniDwell != miniDwellNever {
+		go watchMiniDwell(mine)
+	}
 
 	go func() {
 		res, err := translate(text, pair.Source, pair.Target)
@@ -201,7 +204,12 @@ func showMiniOnMain(text string) {
 			miniState = st
 			ready := miniPageReady
 			if d, ok := miniDwellFor(st.Text, p.MiniDwell); ok {
-				miniTimer.start(time.Now(), d)
+				// The time to read runs once the page shows the result:
+				// right below, or from MiniReady when the page is not up yet.
+				miniTimer.queue(d)
+				if ready {
+					miniTimer.begin(time.Now())
+				}
 				miniDwellNote = miniDwellLabel(p.MiniDwell)
 				if p.MiniDwell == miniDwellAuto {
 					miniDwellNote += fmt.Sprintf(" %.1f 秒", d.Seconds())
@@ -349,6 +357,9 @@ func (Tolk) MiniReady() {
 		miniMu.Lock()
 		miniPageReady = true
 		shown, state := miniShown, miniState
+		if shown {
+			miniTimer.begin(time.Now())
+		}
 		miniMu.Unlock()
 		if shown && miniWin != nil {
 			_ = MiniUpdate.Emit(miniWin, state)

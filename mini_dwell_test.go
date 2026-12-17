@@ -113,6 +113,28 @@ func TestMiniClock(t *testing.T) {
 		}
 	})
 
+	t.Run("a queued countdown runs from begin, once", func(t *testing.T) {
+		var c miniClock
+		c.queue(8 * time.Second)
+		if c.tick(at(60000), false) {
+			t.Fatal("closed before the page showed the result")
+		}
+		c.begin(at(60000))
+		c.begin(at(65000)) // the page reports ready again
+		if c.tick(at(67900), false) {
+			t.Fatal("closed early")
+		}
+		if !c.tick(at(68000), false) {
+			t.Fatal("a second begin moved the deadline")
+		}
+		c.queue(8 * time.Second)
+		c.stop()
+		c.begin(at(70000))
+		if c.tick(at(90000), false) {
+			t.Fatal("stop did not drop the queued countdown")
+		}
+	})
+
 	t.Run("pointer over it while translating, leaves after the result", func(t *testing.T) {
 		var c miniClock
 		c.tick(at(0), true)

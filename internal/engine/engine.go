@@ -19,6 +19,10 @@ type Result struct {
 	// Route names the endpoint an engine with several of them answered from
 	// (微软翻译: "线路1" or "备用"); empty for the others.
 	Route string `json:"route"`
+	// Note says, for the log only, why a route other than the usual one
+	// answered (微软翻译: the one tried first failed or was slow). It never
+	// holds the text or the translation.
+	Note string `json:"-"`
 }
 
 // Engine translates text between two named languages.

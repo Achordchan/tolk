@@ -293,9 +293,9 @@ func TestMicrosoftBackupWaitsOutItsTime(t *testing.T) {
 		t.Fatalf("%+v %v", res, err)
 	}
 	lineOne = true
-	m.mu.Lock()
+	m.offMu.Lock()
 	m.lineOneOffUntil = time.Now().Add(-time.Second) // the backoff is over
-	m.mu.Unlock()
+	m.offMu.Unlock()
 	if res, err := m.Translate(context.Background(), "hello", Auto, "简体中文"); err != nil || res.Route != "线路1" {
 		t.Fatalf("%+v %v", res, err)
 	}
@@ -475,9 +475,9 @@ func TestMicrosoftHungLineOneLeavesBackupTime(t *testing.T) {
 	if err != nil || res.Route != "备用" {
 		t.Fatalf("%+v %v", res, err)
 	}
-	m.mu.Lock()
+	m.offMu.Lock()
 	off := m.lineOneOffUntil
-	m.mu.Unlock()
+	m.offMu.Unlock()
 	if !time.Now().Before(off) {
 		t.Fatal("线路1 should be backed off after timing out")
 	}
@@ -627,5 +627,125 @@ func TestMicrosoftEveryPieceGetsBothRoutes(t *testing.T) {
 	// 线路1 answered last, so it is not held back.
 	if time.Now().Before(m.lineOneOffUntil) {
 		t.Fatal("线路1 should not be backed off")
+	}
+}
+
+// A 线路1 that answers, but slowly, is passed by the backup (#81): the backup
+// is asked once 线路1 has had HedgeAfter, its answer is used, the slow
+// request is dropped without fetching a page again, and the next translation
+// asks the backup first.
+func TestMicrosoftSlowLineOneIsPassedByBackup(t *testing.T) {
+	var mu sync.Mutex
+	hits := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits[r.URL.Path]++
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/translator":
+			w.Write([]byte(`IG:"I" data-iid="D" params_AbusePreventionHelper = [5,"T",3600000];`))
+		case "/ttranslatev3":
+			r.ParseForm() // lets the server notice the client hang up
+			select {
+			case <-time.After(3 * time.Second):
+				w.Write([]byte(`[{"translations":[{"text":"线路一","to":"zh-Hans"}]}]`))
+			case <-r.Context().Done():
+			}
+		case "/translatetext":
+			w.Write([]byte(`[{"detectedLanguage":{"language":"en"},"translations":[{"text":"备用的","to":"zh-Hans"}]}]`))
+		}
+	}))
+	defer srv.Close()
+	m := NewMicrosoft()
+	m.EntryURL = srv.URL + "/translator"
+	m.BackupURL = srv.URL + "/translatetext"
+	m.HedgeAfter = 50 * time.Millisecond
+	start := time.Now()
+	res, err := m.Translate(context.Background(), "hello", Auto, "简体中文")
+	if err != nil || res.Text != "备用的" || res.Route != "备用" || res.Detected != "en" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("took %v: the backup should not wait for 线路1", d)
+	}
+	if !strings.Contains(res.Note, "线路1 50ms 未回") {
+		t.Fatalf("note %q", res.Note)
+	}
+	m.offMu.Lock()
+	off := m.lineOneOffUntil
+	m.offMu.Unlock()
+	if !time.Now().Before(off) {
+		t.Fatal("线路1 lost after going first, so it should be backed off")
+	}
+	time.Sleep(100 * time.Millisecond) // let the dropped request finish
+	mu.Lock()
+	before := hits["/ttranslatev3"]
+	pages := hits["/translator"]
+	mu.Unlock()
+	if pages != 1 {
+		t.Fatalf("the dropped 线路1 request fetched the page again: %d pages", pages)
+	}
+	res, err = m.Translate(context.Background(), "hello", Auto, "简体中文")
+	mu.Lock()
+	after := hits["/ttranslatev3"]
+	mu.Unlock()
+	if err != nil || res.Route != "备用" || res.Note != "" || after != before {
+		t.Fatalf("second: %+v %v, 线路1 hits %d -> %d", res, err, before, after)
+	}
+}
+
+// Pieces sent at once that all have their token refused fetch the page once
+// between them, not once each while holding the lock the others wait on.
+func TestMicrosoftConcurrentRefusalsFetchPageOnce(t *testing.T) {
+	var mu sync.Mutex
+	pages := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/translator":
+			mu.Lock()
+			pages++
+			n := pages
+			mu.Unlock()
+			time.Sleep(50 * time.Millisecond)
+			fmt.Fprintf(w, `IG:"I" data-iid="D" params_AbusePreventionHelper = [5,"T%d",3600000];`, n)
+		case "/ttranslatev3":
+			r.ParseForm()
+			if r.PostForm.Get("token") == "T1" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Write([]byte(`[{"translations":[{"text":"你好","to":"zh-Hans"}]}]`))
+		case "/translatetext":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	m := NewMicrosoft()
+	m.EntryURL = srv.URL + "/translator"
+	m.BackupURL = srv.URL + "/translatetext"
+	if err := m.refresh(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var res Result
+			res, errs[i] = m.Translate(context.Background(), "hello", "英语", "简体中文")
+			if errs[i] == nil && res.Route != "线路1" {
+				errs[i] = fmt.Errorf("route %q", res.Route)
+			}
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pages != 2 {
+		t.Fatalf("%d pages, want the first and one more", pages)
 	}
 }

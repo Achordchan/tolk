@@ -10,6 +10,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -83,7 +84,13 @@ type Microsoft struct {
 	key     int64
 	token   string
 	expires time.Time
-	// lineOneOffUntil: until then the backup is tried before 线路1.
+	// HedgeAfter overrides hedgeAfter (tests).
+	HedgeAfter time.Duration
+
+	// lineOneOffUntil: until then the backup is tried before 线路1. It has
+	// its own lock: mu is held through a page download, which must not hold
+	// up a translation the backup already answered.
+	offMu           sync.Mutex
 	lineOneOffUntil time.Time
 }
 
@@ -97,28 +104,27 @@ func NewMicrosoft() *Microsoft {
 	}
 }
 
-// Warm gets the route the next translation will use ready: for 线路1 it
-// fetches the web token if it is missing or old and keeps the connection open.
+// Warm gets both routes ready, since either may answer the next piece: it
+// opens the connection to the backup and, for 线路1, fetches the web token if
+// it is missing or old and opens that connection too.
 func (m *Microsoft) Warm(ctx context.Context) error {
-	m.mu.Lock()
-	backupFirst := time.Now().Before(m.lineOneOffUntil)
-	m.mu.Unlock()
-	if backupFirst {
-		if strings.HasPrefix(m.BackupURL, "http://") {
-			return nil // tests
-		}
-		return warmHost(ctx, m.Client, m.BackupURL)
+	var backupErr error
+	if !strings.HasPrefix(m.BackupURL, "http://") { // tests
+		backupErr = warmHost(ctx, m.Client, m.BackupURL)
 	}
-	if err := m.refresh(ctx, false); err != nil {
+	if err := m.refresh(ctx, ""); err != nil {
 		return err
 	}
 	m.mu.Lock()
 	host := m.host
 	m.mu.Unlock()
 	if strings.HasPrefix(m.EntryURL, "http://") {
-		return nil // tests
+		return backupErr // tests
 	}
-	return warmHost(ctx, m.Client, "https://"+host+"/translator")
+	if err := warmHost(ctx, m.Client, "https://"+host+"/translator"); err != nil {
+		return err
+	}
+	return backupErr
 }
 
 func (m *Microsoft) Translate(ctx context.Context, text, source, target string) (Result, error) {
@@ -133,9 +139,9 @@ func (m *Microsoft) Translate(ctx context.Context, text, source, target string) 
 	if !ok {
 		return Result{}, unsupported("微软翻译", "源", source)
 	}
-	m.mu.Lock()
+	m.offMu.Lock()
 	backupFirst := time.Now().Before(m.lineOneOffUntil)
-	m.mu.Unlock()
+	m.offMu.Unlock()
 	lineOne := msRoute{routeMain, m.webChunk}
 	backup := msRoute{routeBackup, m.backupChunk}
 	order := []msRoute{lineOne, backup}
@@ -144,13 +150,13 @@ func (m *Microsoft) Translate(ctx context.Context, text, source, target string) 
 	}
 	// The text goes in pieces small enough for one request each. Every piece
 	// gets both routes, starting with the one the piece before it answered
-	// on; a piece that fails there is sent to the other one, and the pieces
-	// already done are kept. Only ctx ending stops the switch, and then its
-	// error is returned as is, so a cancelled translation reads as
-	// context.Canceled, not as a failure.
+	// on (see piece); the pieces already done are kept. Only ctx ending stops
+	// the switch, and then its error is returned as is, so a cancelled
+	// translation reads as context.Canceled, not as a failure.
 	pref := 0 // index in order of the route the last piece answered on
 	var parts []chunkPart
 	var detected string
+	var notes []string
 	for _, chunk := range splitText(text, webChunkLimit) {
 		core := strings.TrimSpace(chunk)
 		if core == "" {
@@ -159,47 +165,127 @@ func (m *Microsoft) Translate(ctx context.Context, text, source, target string) 
 		}
 		lead := chunk[:len(chunk)-len(strings.TrimLeft(chunk, " \t\r\n"))]
 		trail := chunk[len(strings.TrimRight(chunk, " \t\r\n")):]
-		var res Result
-		failed := map[string]error{}
-		for k := range order {
-			i := (pref + k) % len(order)
-			r := order[i]
-			last := k == len(order)-1
-			reqCtx, cancel := ctx, context.CancelFunc(func() {})
-			if !last { // leave the other route its share of the time
-				reqCtx, cancel = firstRouteContext(ctx)
-			}
-			var err error
-			res, err = r.one(reqCtx, core, sl, tl)
-			cancel()
-			if err == nil {
-				pref = i
-				break
-			}
-			if ctx.Err() != nil {
-				return Result{}, ctx.Err()
-			}
-			failed[r.name] = err
-			if r.name == routeMain {
-				m.mu.Lock()
-				m.lineOneOffUntil = time.Now().Add(lineOneBackoff)
-				m.mu.Unlock()
-			}
-			if last {
-				return Result{}, fmt.Errorf("微软翻译两条线路都不可用。线路1：%w；备用：%v", failed[routeMain], failed[routeBackup])
+		res, i, note, err := m.piece(ctx, order, pref, core, sl, tl)
+		for _, n := range note {
+			if !slices.Contains(notes, n) {
+				notes = append(notes, n)
 			}
 		}
+		if err != nil {
+			return Result{}, err
+		}
+		pref = i
 		parts = append(parts, chunkPart{lead, strings.TrimSpace(res.Text), trail})
 		if detected == "" {
 			detected = res.Detected
 		}
 	}
 	if order[pref].name == routeMain {
-		m.mu.Lock()
+		m.offMu.Lock()
 		m.lineOneOffUntil = time.Time{}
-		m.mu.Unlock()
+		m.offMu.Unlock()
 	}
-	return Result{Text: strings.TrimSpace(joinChunks(parts)), Detected: detected, Route: order[pref].name}, nil
+	return Result{Text: strings.TrimSpace(joinChunks(parts)), Detected: detected, Route: order[pref].name,
+		Note: strings.Join(notes, "；")}, nil
+}
+
+// hedgeAfter is how long the route tried first has before the other one is
+// asked as well. 线路1 takes one to five seconds to answer (#81) while the
+// backup answers within half a second, so a 线路1 that has not answered by
+// then is passed by the backup rather than waited for.
+const hedgeAfter = 700 * time.Millisecond
+
+func (m *Microsoft) hedgeDelay() time.Duration {
+	if m.HedgeAfter > 0 {
+		return m.HedgeAfter
+	}
+	return hedgeAfter
+}
+
+// piece translates one piece. It asks order[pref] first; when that fails, or
+// has not answered within hedgeDelay, it also asks the other route, and the
+// first answer wins while the one still running is cancelled. It returns the
+// answer, the index in order of the route that gave it, and log notes on why
+// the route tried first did not answer.
+//
+// 线路1 that fails, or loses to the backup after going first, is backed off
+// for lineOneBackoff, so the next translations ask the backup first.
+func (m *Microsoft) piece(ctx context.Context, order []msRoute, pref int, text, sl, tl string) (Result, int, []string, error) {
+	type answer struct {
+		i       int
+		res     Result
+		err     error
+		timeout bool // the route's own bound ran out, not ctx
+	}
+	answers := make(chan answer, len(order)) // never blocks a route left running
+	var cancels []context.CancelFunc
+	defer func() {
+		for _, c := range cancels {
+			c()
+		}
+	}()
+	started := 0
+	start := func() {
+		i := (pref + started) % len(order)
+		reqCtx, cancel := context.WithCancel(ctx)
+		if started < len(order)-1 { // leave the other route its share of the time
+			reqCtx, cancel = firstRouteContext(ctx)
+		}
+		cancels = append(cancels, cancel)
+		started++
+		go func() {
+			res, err := order[i].one(reqCtx, text, sl, tl)
+			answers <- answer{i, res, err, err != nil && reqCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil}
+		}()
+	}
+	start()
+	hedge := time.NewTimer(m.hedgeDelay())
+	defer hedge.Stop()
+	failed := map[string]error{}
+	var notes []string
+	for done := 0; done < started; {
+		select {
+		case <-ctx.Done():
+			return Result{}, 0, notes, ctx.Err()
+		case <-hedge.C:
+			if started < len(order) {
+				notes = append(notes, fmt.Sprintf("%s %dms 未回，同时请求%s", order[pref].name,
+					m.hedgeDelay().Milliseconds(), order[(pref+1)%len(order)].name))
+				start()
+			}
+		case a := <-answers:
+			done++
+			name := order[a.i].name
+			if a.err == nil {
+				if name == routeBackup && order[pref].name == routeMain {
+					m.backOffLineOne() // 线路1 went first and lost
+				}
+				return a.res, a.i, notes, nil
+			}
+			if ctx.Err() != nil {
+				return Result{}, 0, notes, ctx.Err()
+			}
+			failed[name] = a.err
+			if a.timeout {
+				notes = append(notes, name+"超时")
+			} else {
+				notes = append(notes, fmt.Sprintf("%s失败：%v", name, a.err))
+			}
+			if name == routeMain {
+				m.backOffLineOne()
+			}
+			if started < len(order) {
+				start()
+			}
+		}
+	}
+	return Result{}, 0, notes, fmt.Errorf("微软翻译两条线路都不可用。线路1：%w；备用：%v", failed[routeMain], failed[routeBackup])
+}
+
+func (m *Microsoft) backOffLineOne() {
+	m.offMu.Lock()
+	m.lineOneOffUntil = time.Now().Add(lineOneBackoff)
+	m.offMu.Unlock()
 }
 
 // msRoute is one of the two routes of 微软翻译 and its one-piece request.
@@ -269,10 +355,14 @@ func toFloat(v any) float64 {
 	return 0
 }
 
-func (m *Microsoft) refresh(ctx context.Context, force bool) error {
+// refresh downloads the page for a new token when there is none or it is
+// old, or when refused is the token held: a request had it refused. Pieces
+// running at once that all had the same token refused fetch the page once;
+// the others go on with the token the first one got.
+func (m *Microsoft) refresh(ctx context.Context, refused string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !force && m.token != "" && time.Now().Before(m.expires) {
+	if m.token != "" && time.Now().Before(m.expires) && (refused == "" || m.token != refused) {
 		return nil
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.EntryURL, nil)
@@ -303,7 +393,7 @@ func (m *Microsoft) refresh(ctx context.Context, force bool) error {
 }
 
 func (m *Microsoft) webChunk(ctx context.Context, text, sl, tl string) (Result, error) {
-	if err := m.refresh(ctx, false); err != nil {
+	if err := m.refresh(ctx, ""); err != nil {
 		return Result{}, err
 	}
 	for attempt := 0; attempt < 2; attempt++ {
@@ -333,7 +423,7 @@ func (m *Microsoft) webChunk(ctx context.Context, text, sl, tl string) (Result, 
 		resp.Body.Close()
 		if (resp.StatusCode == 200 || resp.StatusCode == 205) && len(bytes.TrimSpace(body)) == 0 {
 			if attempt == 0 {
-				if err := m.refresh(ctx, true); err != nil {
+				if err := m.refresh(ctx, token); err != nil {
 					return Result{}, err
 				}
 				continue
@@ -342,7 +432,7 @@ func (m *Microsoft) webChunk(ctx context.Context, text, sl, tl string) (Result, 
 		}
 		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && attempt == 0 {
 			// the token or session was refused: fetch a fresh page once
-			if err := m.refresh(ctx, true); err != nil {
+			if err := m.refresh(ctx, token); err != nil {
 				return Result{}, err
 			}
 			continue
@@ -352,7 +442,7 @@ func (m *Microsoft) webChunk(ctx context.Context, text, sl, tl string) (Result, 
 		}
 		res, expired, err := parseMicrosoft(body)
 		if expired && attempt == 0 {
-			if err := m.refresh(ctx, true); err != nil {
+			if err := m.refresh(ctx, token); err != nil {
 				return Result{}, err
 			}
 			continue

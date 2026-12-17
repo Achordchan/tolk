@@ -388,7 +388,8 @@ func (m *Microsoft) refresh(ctx context.Context, refused string) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("微软翻译返回错误：HTTP %d", resp.StatusCode)
+		msg := fmt.Sprintf("微软翻译返回错误：HTTP %d", resp.StatusCode)
+		return &httpError{msg, msg}
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	ig, iid, key, token, expiry, err := parseWebPage(string(body))
@@ -494,15 +495,18 @@ func parseMicrosoft(b []byte) (res Result, expired bool, err error) {
 }
 
 func statusError(service string, status int) error {
+	var msg string
 	switch {
 	case status == 429:
-		return fmt.Errorf("%s暂时限制了当前网络的访问（HTTP 429），请稍后再试", service)
+		msg = fmt.Sprintf("%s暂时限制了当前网络的访问（HTTP 429），请稍后再试", service)
 	case status == 401 || status == 403:
-		return fmt.Errorf("%s拒绝了这次请求（HTTP %d），请稍后重试，或先换一个翻译引擎", service, status)
+		msg = fmt.Sprintf("%s拒绝了这次请求（HTTP %d），请稍后重试，或先换一个翻译引擎", service, status)
 	case status >= 500:
-		return fmt.Errorf("%s服务端暂时不可用（HTTP %d），请稍后重试", service, status)
+		msg = fmt.Sprintf("%s服务端暂时不可用（HTTP %d），请稍后重试", service, status)
+	default:
+		msg = fmt.Sprintf("%s返回错误：HTTP %d", service, status)
 	}
-	return fmt.Errorf("%s返回错误：HTTP %d", service, status)
+	return &httpError{msg, msg}
 }
 
 // ---- chunking ----

@@ -89,7 +89,16 @@ func TestTranslateLogsRouteNotText(t *testing.T) {
 	id = lastLogID()
 	translate("另一段秘密", "英语", "简体中文")
 	if lines := logsSince(id); len(lines) != 1 || !strings.HasPrefix(lines[0], "warn 翻译失败：microsoft，英语→简体中文，5 字，") ||
-		!strings.HasSuffix(lines[0], "：AI翻译失败（HTTP 500）") {
+		!strings.HasSuffix(lines[0], "ms：AI翻译失败") {
+		t.Fatalf("log %q", lines)
+	}
+	// an error Tolk did not write, with no colon, as the native helper may pass on
+	enginesMu.Lock()
+	engines[`microsoft|[null,null]`] = routeEngine{err: errors.New("could not translate 第四段秘密")}
+	enginesMu.Unlock()
+	id = lastLogID()
+	translate("第四段秘密", "英语", "简体中文")
+	if lines := logsSince(id); len(lines) != 1 || !strings.HasSuffix(lines[0], "ms：未识别的错误") {
 		t.Fatalf("log %q", lines)
 	}
 	enginesMu.Lock()
@@ -121,6 +130,12 @@ func TestLogBatchIsOneLine(t *testing.T) {
 	logBatch(engine.Auto, "简体中文", rs, ts, errs, time.Second)
 	if lines := logsSince(id); len(lines) != 1 || !strings.HasPrefix(lines[0], "warn 批量翻译有 1 段失败：") ||
 		!strings.HasSuffix(lines[0], "：内置引擎翻译失败") {
+		t.Fatalf("log %q", lines)
+	}
+	errs[1] = errors.New("helper failed on 原文秘密")
+	id = lastLogID()
+	logBatch(engine.Auto, "简体中文", rs, ts, errs, time.Second)
+	if lines := logsSince(id); len(lines) != 1 || !strings.HasSuffix(lines[0], "：未识别的错误") || strings.Contains(lines[0], "秘密") {
 		t.Fatalf("log %q", lines)
 	}
 }

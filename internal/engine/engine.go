@@ -67,19 +67,81 @@ func warmHost(ctx context.Context, c *http.Client, url string) error {
 	return resp.Body.Close()
 }
 
-var httpStatusRe = regexp.MustCompile(`HTTP (\d{3})`)
+// httpError is a service answering with an HTTP error status. Its text may
+// hold what the service said; logText is Tolk's own words and the status.
+type httpError struct{ msg, logText string }
+
+func (e *httpError) Error() string { return e.msg }
+
+// logPrefixes are how the errors of the engines, and of the settings a
+// translation reads, begin: Tolk's own words. LogReason logs one of them and
+// never what follows it. Longer ones come first where one starts another.
+var logPrefixes = []string{
+	"Apple 本地翻译需要 macOS 15.1 或更高版本的原生助手",
+	"Apple 本地翻译没有返回译文",
+	"上游暂时限制访问",
+	"内置引擎请求失败",
+	"内置引擎翻译失败",
+	"内置引擎没有返回译文",
+	"请在设置 → 翻译服务中安装 Achord 翻译插件",
+	"未设置DeepL API密钥",
+	"无法连接到 DeepL 服务",
+	"DeepL翻译失败",
+	"DeepL未返回翻译结果",
+	"没有要翻译的文本",
+	"Google 翻译失败（需要能访问海外网站的网络）",
+	"Google 返回了无法识别的结果",
+	"Google 返回了空结果",
+	"无法连接到微软翻译备用线路",
+	"无法连接到微软翻译",
+	"微软翻译页面结构已变化",
+	"微软翻译访问令牌解析失败",
+	"微软翻译未返回结果",
+	"微软翻译未返回翻译结果",
+	"微软翻译请求失败",
+	"微软翻译返回了无法识别的结果",
+	"微软翻译返回错误",
+	"未设置模型URL",
+	"未设置模型名称",
+	"未设置API密钥",
+	"无法连接到 AI 翻译服务",
+	"AI翻译失败",
+	"AI未返回翻译结果",
+	"译文过长被截断",
+	"无法读取翻译服务配置",
+}
+
+// msStatusRe is 微软翻译's "statusCode" in a reply, which is only a number.
+var msStatusRe = regexp.MustCompile(`^微软翻译返回状态 -?\d+$`)
+
+func logPrefix(msg string) string {
+	if msStatusRe.MatchString(msg) {
+		return msg
+	}
+	for _, p := range logPrefixes {
+		if strings.HasPrefix(msg, p) {
+			return p
+		}
+	}
+	return ""
+}
 
 // LogReason says why a translation failed in words safe to write to the log,
-// which goes out with feedback reports. Engines put what a server answered
-// into their errors (an AI service's response body, DeepL's message, a
-// request URL holding the text), and a server may echo the text sent to it,
-// so the error itself is never logged: only what Tolk wrote before the first
-// colon, which the engines here never fill from a reply, the HTTP status, and
-// the kind of failure.
+// which goes out with feedback reports. Engines put what a server or the
+// native helper answered into their errors (an AI service's response body,
+// DeepL's message, a request URL holding the text), and that may echo the
+// text sent, so no error text is logged unless Tolk wrote it: the kind of
+// failure, an HTTP status the engine read off the response, and the start of
+// an error from logPrefixes. Anything else is "未识别的错误".
 func LogReason(err error) string {
 	var routes *routesError
 	var unsup *UnsupportedError
+	var status *httpError
 	var netErr net.Error
+	prefix := ""
+	if err != nil {
+		prefix = logPrefix(err.Error())
+	}
 	switch {
 	case err == nil:
 		return ""
@@ -91,21 +153,18 @@ func LogReason(err error) string {
 		return fmt.Sprintf("两条线路都不可用（线路1：%s；备用：%s）", LogReason(routes.main), LogReason(routes.backup))
 	case errors.As(err, &unsup):
 		return unsup.Error() // names only languages from the table
+	case errors.As(err, &status):
+		if prefix != "" && error(status) != err { // wrapped, as Google does
+			return prefix + "（" + status.logText + "）"
+		}
+		return status.logText
+	case errors.As(err, &netErr):
+		if prefix != "" {
+			return prefix + "（网络错误）"
+		}
+		return "网络错误"
+	case prefix != "":
+		return prefix
 	}
-	msg := err.Error()
-	head := msg
-	if i := strings.IndexAny(head, ":："); i >= 0 {
-		head = strings.TrimSpace(head[:i])
-	}
-	var tags []string
-	if m := httpStatusRe.FindStringSubmatch(msg); m != nil && !strings.Contains(head, m[0]) {
-		tags = append(tags, m[0])
-	}
-	if errors.As(err, &netErr) {
-		tags = append(tags, "网络错误")
-	}
-	if len(tags) > 0 {
-		head += "（" + strings.Join(tags, "，") + "）"
-	}
-	return head
+	return "未识别的错误"
 }

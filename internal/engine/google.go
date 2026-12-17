@@ -109,7 +109,8 @@ func (g *Google) get(ctx context.Context, base string, q url.Values) ([]byte, er
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		msg := fmt.Sprintf("HTTP %d", resp.StatusCode)
+		return nil, &httpError{msg, msg}
 	}
 	return io.ReadAll(resp.Body)
 }

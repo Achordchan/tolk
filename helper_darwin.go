@@ -198,7 +198,10 @@ func helperHandle(ctx context.Context, op string, params json.RawMessage) (any, 
 		out := make([]string, len(in.Texts))
 		var wg sync.WaitGroup
 		errs := make([]error, len(in.Texts))
+		results := make([]TranslateResult, len(in.Texts))
+		infos := make([]translation, len(in.Texts))
 		sem := make(chan struct{}, 4)
+		start := time.Now()
 		for i, t := range in.Texts {
 			wg.Add(1)
 			go func() {
@@ -208,11 +211,12 @@ func helperHandle(ctx context.Context, op string, params json.RawMessage) (any, 
 				if strings.TrimSpace(t) == "" {
 					return
 				}
-				r, err := translate(t, in.Source, in.Target)
-				out[i], errs[i] = r.Text, err
+				results[i], infos[i], errs[i] = translateQuiet(context.Background(), t, in.Source, in.Target)
+				out[i] = results[i].Text
 			}()
 		}
 		wg.Wait()
+		logBatch(in.Source, in.Target, results, infos, errs, time.Since(start))
 		for _, err := range errs {
 			if err != nil {
 				return nil, err

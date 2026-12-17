@@ -68,7 +68,8 @@ func (o *OpenAICompat) Translate(ctx context.Context, text, source, target strin
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		return Result{}, fmt.Errorf("AI翻译失败: HTTP %d %s", resp.StatusCode, o.scrub(strings.TrimSpace(string(raw))))
+		return Result{}, &httpError{fmt.Sprintf("AI翻译失败: HTTP %d %s", resp.StatusCode, o.scrub(strings.TrimSpace(string(raw)))),
+			fmt.Sprintf("AI翻译失败（HTTP %d）", resp.StatusCode)}
 	}
 	var out struct {
 		Choices []struct {

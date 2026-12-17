@@ -71,7 +71,8 @@ func (d *DeepL) Translate(ctx context.Context, text, source, target string) (Res
 			Message string `json:"message"`
 		}
 		_ = json.Unmarshal(raw, &e)
-		return Result{}, fmt.Errorf("DeepL翻译失败: HTTP %d %s", resp.StatusCode, e.Message)
+		return Result{}, &httpError{fmt.Sprintf("DeepL翻译失败: HTTP %d %s", resp.StatusCode, e.Message),
+			fmt.Sprintf("DeepL翻译失败（HTTP %d）", resp.StatusCode)}
 	}
 	var out struct {
 		Translations []struct {

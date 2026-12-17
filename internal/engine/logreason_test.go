@@ -108,7 +108,8 @@ func TestEveryEngineErrorHasALogPrefix(t *testing.T) {
 // A language name a caller passed is not logged unless it is in the table.
 func TestLogLanguageAndUnsupported(t *testing.T) {
 	odd := "机密\nsecret"
-	if LogLanguage(Auto) != Auto || LogLanguage("简体中文") != "简体中文" || LogLanguage(odd) != "其他语言" {
+	if LogLanguage(Auto) != Auto || LogLanguage("简体中文") != "简体中文" || LogLanguage("中文") != "中文" ||
+		LogLanguage(odd) != "其他语言" {
 		t.Fatal(LogLanguage(odd))
 	}
 	_, err := NewMicrosoft().Translate(context.Background(), "x", odd, "简体中文")

@@ -178,10 +178,11 @@ func LogReason(err error) string {
 }
 
 // LogLanguage is a language label as the log may show it: one from the
-// language table or 自动检测. Anything else a caller passed, which could be
-// any text, shows as "其他语言".
+// language table, 自动检测, or 中文, the old label the 内置引擎 still takes
+// (builtinSource, builtinTarget). Anything else a caller passed, which could
+// be any text, shows as "其他语言".
 func LogLanguage(label string) string {
-	if label == Auto || slices.Contains(Languages, label) {
+	if label == Auto || label == "中文" || slices.Contains(Languages, label) {
 		return label
 	}
 	return "其他语言"

@@ -547,7 +547,7 @@ func baseReport(kind, title, description string, withLogs bool) report.Report {
 		add("翻译引擎", engine)
 		p := s.Prefs
 		add("语言", p.SourceLang+" → "+p.TargetLang)
-		add("设置", fmt.Sprintf("小窗 %v · 双击复制 %v(%dms) · 主题 %s", p.MiniMode, p.DoubleCopy, p.DoubleCopyMs, p.Theme))
+		add("设置", fmt.Sprintf("小窗 %v(停留 %s) · 双击复制 %v(%dms) · 主题 %s", p.MiniMode, miniDwellLabel(p.MiniDwell), p.DoubleCopy, p.DoubleCopyMs, p.Theme))
 	}
 	add("原生助手", helperVersion())
 	if exe, err := os.Executable(); err == nil {

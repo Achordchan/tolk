@@ -20,36 +20,12 @@ const shown = (name: string) => SHOWN[name] ?? name;
 
 void initLook();
 
-let dismissTimer: number | undefined;
-let hovering = false;
-let remaining = 0;
-let deadline = 0;
-
-function stopDismiss() {
-  clearTimeout(dismissTimer);
-  dismissTimer = undefined;
-}
-
-function scheduleDismiss(ms: number) {
-  stopDismiss();
-  remaining = ms;
-  if (hovering) return;
-  deadline = Date.now() + ms;
-  dismissTimer = window.setTimeout(() => void Tolk.hideMini(), ms);
-}
-
-document.body.addEventListener("mouseenter", () => {
-  hovering = true;
-  if (dismissTimer !== undefined) remaining = Math.max(300, deadline - Date.now());
-  stopDismiss();
-});
-document.body.addEventListener("mouseleave", () => {
-  hovering = false;
-  if (remaining > 0) scheduleDismiss(remaining);
-});
+// mini.go closes the bubble when its time is up (停留时间), and keeps it up
+// while the pointer is over it: on macOS this page, shown without focus,
+// never hears the mouse come or go.
 
 addEventListener("keydown", (e) => {
-  if (e.key === "Escape") void Tolk.hideMini();
+  if (e.key === "Escape") void Tolk.closeMini("Esc");
 });
 
 $("#to-main").addEventListener("click", () => void Tolk.miniToMain());
@@ -113,18 +89,14 @@ events.mini.on((s) => {
     body.textContent = "";
     meta.textContent = "";
     if (!wasLoading) playDouble(keys, 160, 80);
-    stopDismiss();
-    remaining = 0;
   } else if (s.state === "error") {
     body.classList.add("error");
     body.textContent = s.text;
     meta.textContent = "";
-    scheduleDismiss(8000);
   } else {
     body.textContent = s.text;
     const from = langName(s.detected) || (s.source === "自动检测" ? "" : shown(s.source));
     meta.textContent = [from, `→ ${shown(s.target)}`].filter(Boolean).join(" ");
-    scheduleDismiss(8000);
   }
   if (wasLoading && s.state !== "translating") replay(body, "land");
   fit();

@@ -58,6 +58,7 @@ export function initSettings(h: Hooks) {
   const sDc = $<HTMLInputElement>("#s-dc");
   const sDcMs = $<HTMLSelectElement>("#s-dc-ms");
   const sMini = $<HTMLInputElement>("#s-mini");
+  const sMiniDwell = $<HTMLSelectElement>("#s-mini-dwell");
   const sAuto = $<HTMLInputElement>("#s-autostart");
   const sSrcFont = $<HTMLInputElement>("#s-src-font");
   const sDstFont = $<HTMLInputElement>("#s-dst-font");
@@ -121,6 +122,17 @@ export function initSettings(h: Hooks) {
       }),
     );
   }
+
+  // ---- Mini ----
+  const DWELLS = ["0", "8", "15", "30", "-1"];
+  /** A time set by hand in the config file shows as its own choice. */
+  function showDwell(sec: number) {
+    [...sMiniDwell.options].filter((o) => !DWELLS.includes(o.value)).forEach((o) => o.remove());
+    if (!DWELLS.includes(String(sec))) sMiniDwell.append(new Option(`自定义（${sec} 秒）`, String(sec)));
+    sMiniDwell.value = String(sec);
+  }
+  const syncMini = () => $("#mini-sub").classList.toggle("off", !sMini.checked);
+  sMini.addEventListener("change", syncMini);
 
   // ---- shortcuts ----
   const SPEEDS = ["350", "550", "800"];
@@ -386,6 +398,7 @@ export function initSettings(h: Hooks) {
     if (!dlg.open) return;
     sMini.checked = p.miniMode;
     syncSaved("s-mini", p.miniMode);
+    syncMini();
   });
 
   // The icon on 关于 says the app's name in another language at each click.
@@ -455,6 +468,8 @@ export function initSettings(h: Hooks) {
       showSpeed(cfg.prefs.doubleCopyMs);
       syncDc();
       sMini.checked = cfg.prefs.miniMode;
+      showDwell(cfg.prefs.miniDwell);
+      syncMini();
       autostartWas = autostart;
       sAuto.checked = autostartWas;
       draftTheme = saved.theme;
@@ -523,6 +538,7 @@ export function initSettings(h: Hooks) {
       });
       await Tolk.setDoubleCopy(sDc.checked, Number(sDcMs.value));
       await Tolk.setMini(sMini.checked);
+      if (Number(sMiniDwell.value) !== saved.miniDwell) await Tolk.setMiniDwell(Number(sMiniDwell.value));
       if (sAuto.checked !== autostartWas) await Tolk.setAutostart(sAuto.checked);
       await Tolk.setAppearance(draftTheme, Number(sSrcFont.value), Number(sDstFont.value));
       await h.mac?.save();

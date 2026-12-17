@@ -541,7 +541,7 @@ func miniClickAt(x, y int) {
 	if !visible || (x >= r.X && x < r.Right() && y >= r.Y && y < r.Bottom()) {
 		return
 	}
-	Tolk{}.HideMini()
+	hideMini(fmt.Sprintf("点击窗外（%d,%d）", x, y))
 }
 
 // onMouse runs inside the mouse hook.

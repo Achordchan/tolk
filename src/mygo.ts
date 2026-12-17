@@ -125,6 +125,11 @@ export interface PanelView {
  */
 export interface Prefs {
   miniMode: boolean;
+  /**
+   * MiniDwell is how long the Mini bubble stays up: 0 follows the length
+   * of the translation, -1 never closes it by itself, else seconds.
+   */
+  miniDwell: number;
   doubleCopy: boolean;
   doubleCopyMs: number;
   /**
@@ -237,7 +242,11 @@ export interface UpdateState {
   percent: number;
   error: string;
   source: string;
-  /** Download is where to get the installer by hand (state manual). */
+  /**
+   * Download is where to get the installer by hand: the installer itself
+   * (state manual), or the website to pick a download route on after the
+   * automatic download failed over every route (state error).
+   */
   download: string;
 }
 
@@ -273,6 +282,8 @@ export const Tolk = {
   clearConsole: bind<[], void>("Tolk.ClearConsole", () => []),
   /** ClipboardText returns the current clipboard text. */
   clipboardText: bind<[], string>("Tolk.ClipboardText", () => []),
+  /** CloseMini closes the bubble from its page; reason says why, for the log. */
+  closeMini: bind<[string], void>("Tolk.CloseMini", (reason: string) => [reason]),
   /** ConsoleLines returns the log lines newer than after. */
   consoleLines: bind<[number], Entry[]>("Tolk.ConsoleLines", (after: number) => [after]),
   /**
@@ -291,8 +302,6 @@ export const Tolk = {
   getPrefs: bind<[], Prefs>("Tolk.GetPrefs", () => []),
   /** GetSettings returns the current settings without any secret. */
   getSettings: bind<[], Settings>("Tolk.GetSettings", () => []),
-  /** HideMini closes the bubble and drops the request in flight. */
-  hideMini: bind<[], void>("Tolk.HideMini", () => []),
   /** InputAssistTrigger does what the shortcut does (the settings page's 测试). */
   inputAssistTrigger: bind<[], void>("Tolk.InputAssistTrigger", () => []),
   installPlugin: bind<[], void>("Tolk.InstallPlugin", () => []),
@@ -361,6 +370,11 @@ export const Tolk = {
   setMacHotkeys: bind<[boolean, boolean, number], void>("Tolk.SetMacHotkeys", (system: boolean, screenshot: boolean, keyCode: number) => [system, screenshot, keyCode]),
   /** SetMini turns the Mini bubble on or off. */
   setMini: bind<[boolean], void>("Tolk.SetMini", (on: boolean) => [on]),
+  /**
+   * SetMiniDwell sets how long the Mini bubble stays up (Prefs.MiniDwell). It
+   * applies from the next translation.
+   */
+  setMiniDwell: bind<[number], void>("Tolk.SetMiniDwell", (sec: number) => [sec]),
   /**
    * SetScreenshotAutoTranslate sets whether a screenshot translates as soon as
    * the region is selected. It applies from the next screenshot.

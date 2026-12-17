@@ -426,7 +426,7 @@ events.copied.on((text) => {
 
 events.macNotice.on((m) => toast(m));
 
-for (const id of ["#s-vendor", "#s-dc-ms", "#ia-shortcut", "#ia-scope", "#c-level"]) enhanceSelect($<HTMLSelectElement>(id));
+for (const id of ["#s-vendor", "#s-dc-ms", "#s-mini-dwell", "#ia-shortcut", "#ia-scope", "#c-level"]) enhanceSelect($<HTMLSelectElement>(id));
 const settings = initSettings({
   os: about.os,
   toast,

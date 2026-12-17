@@ -14,7 +14,10 @@ import (
 // Prefs are Tolk's own switches, kept under "tolk" in the shared config file
 // so dazuo-win ignores them. The language pair lives where dazuo-win keeps it.
 type Prefs struct {
-	MiniMode     bool `json:"miniMode"`
+	MiniMode bool `json:"miniMode"`
+	// MiniDwell is how long the Mini bubble stays up: 0 follows the length
+	// of the translation, -1 never closes it by itself, else seconds.
+	MiniDwell    int  `json:"miniDwell"`
 	DoubleCopy   bool `json:"doubleCopy"`
 	DoubleCopyMs int  `json:"doubleCopyMs"`
 	// macOS: listen for ⌘C⌘C system-wide through the helper (needs Accessibility)
@@ -123,6 +126,9 @@ func loadPrefs() Prefs {
 		if v, ok := t["mini_mode"].(bool); ok {
 			out.MiniMode = v
 		}
+		if v, ok := t["mini_dwell"].(float64); ok && v == float64(int(v)) && validMiniDwell(int(v)) {
+			out.MiniDwell = int(v)
+		}
 		if v, ok := t["double_copy"].(bool); ok {
 			out.DoubleCopy = v
 		}
@@ -207,6 +213,15 @@ func (Tolk) SetLanguages(source, target string) error {
 // SetMini turns the Mini bubble on or off.
 func (Tolk) SetMini(on bool) error {
 	return setTolkPref(func(t map[string]any) { t["mini_mode"] = on })
+}
+
+// SetMiniDwell sets how long the Mini bubble stays up (Prefs.MiniDwell). It
+// applies from the next translation.
+func (Tolk) SetMiniDwell(sec int) error {
+	if !validMiniDwell(sec) {
+		return fmt.Errorf("小窗停留时间需要在 %d 到 %d 秒之间", miniDwellMinSec, miniDwellMaxSec)
+	}
+	return setTolkPref(func(t map[string]any) { t["mini_dwell"] = sec })
 }
 
 // SetDoubleCopy sets the Cmd/Ctrl+C+C switch and its time window.

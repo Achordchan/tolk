@@ -35,6 +35,18 @@ func Register(name string, build func() (engine.Engine, error)) {
 	extra[name] = build
 }
 
+// KnownAPI reports whether api names an engine BuildEngine can make, so the
+// log can show it; the config may hold any text there.
+func KnownAPI(api string) bool {
+	switch api {
+	case "google", "deepl", "openai_compat", "microsoft", "achord_builtin":
+		return true
+	}
+	extraMu.Lock()
+	defer extraMu.Unlock()
+	return extra[api] != nil
+}
+
 // BuildEngine creates the engine named by api from a legacy config map.
 // Keys stay on the Go side; nothing here is sent to the page.
 func BuildEngine(m map[string]any, api string) (engine.Engine, error) {

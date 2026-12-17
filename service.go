@@ -154,17 +154,31 @@ func logTranslation(t translation, source, target string, r TranslateResult, err
 		return
 	}
 	if err != nil {
-		Logs.Warnf("翻译失败：%s，%s→%s，%d 字，%dms：%s", t.api, source, target, t.runes, t.took.Milliseconds(), engine.LogReason(err))
+		Logs.Warnf("翻译失败：%s，%s，%d 字，%dms：%s", logAPI(t.api), logPair(source, target), t.runes, t.took.Milliseconds(), engine.LogReason(err))
 		return
 	}
-	Logs.Infof("翻译：%s，%s→%s，%d 字，%dms%s", engineRoute(t.api, r.Route), source, target, t.runes, t.took.Milliseconds(), noteSuffix(r.Note))
+	Logs.Infof("翻译：%s，%s，%d 字，%dms%s", engineRoute(t.api, r.Route), logPair(source, target), t.runes, t.took.Milliseconds(), noteSuffix(r.Note))
+}
+
+// logAPI is the engine as the log shows it: its name when Tolk knows it, as
+// the config may hold any text there.
+func logAPI(api string) string {
+	if legacy.KnownAPI(api) {
+		return api
+	}
+	return "其他引擎"
+}
+
+// logPair is the language pair as the log shows it (engine.LogLanguage).
+func logPair(source, target string) string {
+	return engine.LogLanguage(source) + "→" + engine.LogLanguage(target)
 }
 
 func engineRoute(api, route string) string {
 	if route == "" {
-		return api
+		return logAPI(api)
 	}
-	return api + "·" + route
+	return logAPI(api) + "·" + route
 }
 
 func noteSuffix(note string) string {
@@ -365,8 +379,8 @@ func (Tolk) ClipboardText() string { return mygo.Clipboard.ReadText() }
 func logBatch(source, target string, rs []TranslateResult, ts []translation, errs []error, took time.Duration) {
 	var apis []string
 	for i := range rs {
-		if a := ts[i].api; a != "" && !slices.Contains(apis, a) {
-			apis = append(apis, a)
+		if a := ts[i].api; a != "" && !slices.Contains(apis, logAPI(a)) {
+			apis = append(apis, logAPI(a))
 		}
 	}
 	var segs, runes, cached, failed int
@@ -408,7 +422,7 @@ func logBatch(source, target string, rs []TranslateResult, ts []translation, err
 	if segs == 0 {
 		return
 	}
-	desc := fmt.Sprintf("%s，%s→%s，%d 段 共 %d 字，%dms", strings.Join(apis, "、"), source, target, segs, runes, took.Milliseconds())
+	desc := fmt.Sprintf("%s，%s，%d 段 共 %d 字，%dms", strings.Join(apis, "、"), logPair(source, target), segs, runes, took.Milliseconds())
 	if len(routeOrder) > 0 {
 		counts := make([]string, len(routeOrder))
 		for i, r := range routeOrder {

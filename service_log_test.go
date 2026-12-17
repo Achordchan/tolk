@@ -152,3 +152,16 @@ func TestLogBatchNamesEveryEngine(t *testing.T) {
 		t.Fatalf("log %q\nwant %q", lines, want)
 	}
 }
+
+// A language or engine name that is not Tolk's own, which a caller or the
+// config could fill with anything, is not logged as given.
+func TestLogShowsOnlyKnownNames(t *testing.T) {
+	id := lastLogID()
+	logTranslation(translation{api: "secret\nengine", runes: 1}, "机密\n语言", "简体中文", TranslateResult{}, nil)
+	logBatch("机密\n语言", "简体中文", []TranslateResult{{}}, []translation{{api: "secret\nengine", runes: 1}}, []error{nil}, time.Second)
+	lines := logsSince(id)
+	if len(lines) != 2 || lines[0] != "info 翻译：其他引擎，其他语言→简体中文，1 字，0ms" ||
+		lines[1] != "info 批量翻译：其他引擎，其他语言→简体中文，1 段 共 1 字，1000ms" {
+		t.Fatalf("log %q", lines)
+	}
+}

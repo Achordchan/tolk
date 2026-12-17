@@ -245,6 +245,7 @@ func (m *Microsoft) piece(ctx context.Context, order []msRoute, pref int, text, 
 	hedge := time.NewTimer(m.hedgeDelay())
 	defer hedge.Stop()
 	failed := map[string]error{}
+	timedOut := map[string]bool{}
 	var notes []string
 	for done := 0; done < started; {
 		select {
@@ -269,6 +270,7 @@ func (m *Microsoft) piece(ctx context.Context, order []msRoute, pref int, text, 
 				return Result{}, 0, notes, ctx.Err()
 			}
 			failed[name] = a.err
+			timedOut[name] = a.timeout
 			if a.timeout {
 				notes = append(notes, name+"超时")
 			} else {
@@ -282,11 +284,16 @@ func (m *Microsoft) piece(ctx context.Context, order []msRoute, pref int, text, 
 			}
 		}
 	}
-	return Result{}, 0, notes, &routesError{failed[routeMain], failed[routeBackup]}
+	return Result{}, 0, notes, &routesError{failed[routeMain], failed[routeBackup], timedOut[routeMain], timedOut[routeBackup]}
 }
 
 // routesError is 微软翻译 failing on both routes. It unwraps to 线路1's error.
-type routesError struct{ main, backup error }
+// mainTimeout and backupTimeout say a route ran out of the time it was given,
+// which its error, a connection failure, does not tell.
+type routesError struct {
+	main, backup               error
+	mainTimeout, backupTimeout bool
+}
 
 func (e *routesError) Error() string {
 	return fmt.Sprintf("微软翻译两条线路都不可用。线路1：%v；备用：%v", e.main, e.backup)

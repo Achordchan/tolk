@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -150,9 +151,16 @@ func LogReason(err error) string {
 	case errors.Is(err, context.Canceled):
 		return "已取消"
 	case errors.As(err, &routes):
-		return fmt.Sprintf("两条线路都不可用（线路1：%s；备用：%s）", LogReason(routes.main), LogReason(routes.backup))
+		reason := func(err error, timeout bool) string {
+			if timeout {
+				return "超时"
+			}
+			return LogReason(err)
+		}
+		return fmt.Sprintf("两条线路都不可用（线路1：%s；备用：%s）", reason(routes.main, routes.mainTimeout),
+			reason(routes.backup, routes.backupTimeout))
 	case errors.As(err, &unsup):
-		return unsup.Error() // names only languages from the table
+		return "不支持所选语言" // the name in it is whatever the caller passed
 	case errors.As(err, &status):
 		if prefix != "" && error(status) != err { // wrapped, as Google does
 			return prefix + "（" + status.logText + "）"
@@ -167,4 +175,14 @@ func LogReason(err error) string {
 		return prefix
 	}
 	return "未识别的错误"
+}
+
+// LogLanguage is a language label as the log may show it: one from the
+// language table or 自动检测. Anything else a caller passed, which could be
+// any text, shows as "其他语言".
+func LogLanguage(label string) string {
+	if label == Auto || slices.Contains(Languages, label) {
+		return label
+	}
+	return "其他语言"
 }
